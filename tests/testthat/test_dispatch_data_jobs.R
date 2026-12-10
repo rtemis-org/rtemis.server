@@ -16,7 +16,7 @@ library(data.table)
 # File-level: ensure a daemon pool is available for the job-flow tests.
 # See note in test_jobs.R.
 if (!isTRUE(getOption("rtemislive.test_daemons_started"))) {
-  mirai::daemons(2L)
+  mirai::daemons(2L, .compute = .RTEMISLIVE_COMPUTE)
   options(rtemislive.test_daemons_started = TRUE)
 }
 
@@ -311,7 +311,7 @@ test_that("data.upload.cancel drops pending upload", {
 })
 
 
-# train -> job.list / status / cancel / result / delete ----------------------
+# train -> job.list / status / abort / result / delete -----------------------
 
 test_that("train + job.list + job.status + job.result happy path (GLM regression)", {
   clear_sessions()
@@ -353,7 +353,7 @@ test_that("train + job.list + job.status + job.result happy path (GLM regression
   job_id <- submitted[["result"]][["job_id"]]
   expect_match(job_id, "^job-")
 
-  # job.list should include it
+  # job.list includes it
   listed <- dispatch_request(conn, make_request("job.list"), server)
   expect_true(listed[["ok"]])
   ids <- vapply(listed[["result"]][["jobs"]], `[[`, character(1L), "job_id")
@@ -364,7 +364,7 @@ test_that("train + job.list + job.status + job.result happy path (GLM regression
   job <- s[["jobs"]][[job_id]]
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_equal(job[["status"]], "complete")
+  expect_equal(job[["status"]], "completed")
 
   # job.status returns the summary
   status <- dispatch_request(
@@ -373,7 +373,7 @@ test_that("train + job.list + job.status + job.result happy path (GLM regression
     server
   )
   expect_true(status[["ok"]])
-  expect_equal(status[["result"]][["status"]], "complete")
+  expect_equal(status[["result"]][["status"]], "completed")
 
   # job.result returns a to_json-shaped object
   result <- dispatch_request(
@@ -445,7 +445,7 @@ test_that("train accepts preprocessor_config and runs end-to-end", {
   job <- s[["jobs"]][[job_id]]
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_equal(job[["status"]], "complete")
+  expect_equal(job[["status"]], "completed")
   expect_true(inherits(job[["result"]], "rtemis::Supervised"))
 })
 
@@ -502,21 +502,21 @@ test_that("train with unknown data_handle -> not_found", {
   expect_equal(resp[["error"]][["code"]], "not_found")
 })
 
-test_that("job.status / job.cancel / job.delete / job.result errors", {
+test_that("job.status / job.abort / job.delete / job.result errors", {
   clear_sessions()
   on.exit(clear_sessions(), add = TRUE)
   server <- make_server()
   conn <- authed_conn(server, attach_session = "s")
 
   # Missing job_id
-  for (m in c("job.status", "job.cancel", "job.delete", "job.result")) {
+  for (m in c("job.status", "job.abort", "job.delete", "job.result")) {
     r <- dispatch_request(conn, make_request(m), server)
     expect_false(r[["ok"]], info = m)
     expect_equal(r[["error"]][["code"]], "invalid_params", info = m)
   }
 
   # Unknown job_id
-  for (m in c("job.status", "job.cancel")) {
+  for (m in c("job.status", "job.abort")) {
     r <- dispatch_request(
       conn,
       make_request(m, params = list(job_id = "job-nope")),
@@ -567,6 +567,7 @@ test_that("job.result unsupported slice -> invalid_params", {
   )
   expect_false(resp[["ok"]])
   expect_equal(resp[["error"]][["code"]], "invalid_params")
+  expect_match(resp[["error"]][["message"]], "`roc`, `pr`", fixed = TRUE)
 })
 
 test_that("job.result `predictions` on a non-Supervised result -> invalid_params", {
@@ -590,7 +591,7 @@ test_that("job.result `predictions` on a non-Supervised result -> invalid_params
   expect_equal(resp[["error"]][["code"]], "invalid_params")
 })
 
-test_that("job.cancel marks cancelling, then cancelled after resolution", {
+test_that("job.abort records the request, then the job ends aborted", {
   clear_sessions()
   on.exit(clear_sessions(), add = TRUE)
   server <- make_server()
@@ -601,16 +602,17 @@ test_that("job.cancel marks cancelling, then cancelled after resolution", {
 
   resp <- dispatch_request(
     conn,
-    make_request("job.cancel", params = list(job_id = job[["id"]])),
+    make_request("job.abort", params = list(job_id = job[["id"]])),
     server
   )
   expect_true(resp[["ok"]])
-  expect_true(resp[["result"]][["cancelled"]])
-  expect_equal(job[["status"]], "cancelling")
+  expect_equal(resp[["result"]][["status"]], "running")
+  expect_false(is.null(resp[["result"]][["abort_requested_at"]]))
 
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_equal(job[["status"]], "cancelled")
+  expect_equal(job[["status"]], "aborted")
+  expect_equal(job_summary(job)[["cause"]], "request")
 })
 
 test_that("job.delete removes a finished job", {
@@ -779,7 +781,7 @@ test_that("job.load registers an uploaded Supervised result as a complete job", 
   expect_true(resp[["ok"]])
   job_id <- resp[["result"]][["job_id"]]
   expect_match(job_id, "^job-")
-  expect_equal(resp[["result"]][["status"]], "complete")
+  expect_equal(resp[["result"]][["status"]], "completed")
   expect_equal(resp[["result"]][["type"]], "train")
 
   # Every other job.* RPC serves it exactly as a trained job -- the whole
@@ -790,7 +792,7 @@ test_that("job.load registers an uploaded Supervised result as a complete job", 
     server
   )
   expect_true(status[["ok"]])
-  expect_equal(status[["result"]][["status"]], "complete")
+  expect_equal(status[["result"]][["status"]], "completed")
 
   result <- dispatch_request(
     conn,
@@ -813,13 +815,13 @@ test_that("job.load's timing comes from the model's own session, not upload time
   conn <- authed_conn(server, attach_session = "s")
 
   trained <- train_glm_result(conn, server)
-  obs_session <- prop(trained, "session")
+  obs_session <- S7::prop(trained, "session")
   skip_if(
     is.null(obs_session),
     "fitted result carries no observability session"
   )
-  run_started <- prop(obs_session, "started")
-  run_finished <- prop(obs_session, "finished")
+  run_started <- S7::prop(obs_session, "started")
+  run_finished <- S7::prop(obs_session, "finished")
   skip_if(
     is.null(run_started) || is.null(run_finished),
     "session recorded no wall-clock bounds"
@@ -840,11 +842,11 @@ test_that("job.load's timing comes from the model's own session, not upload time
     1e-3
   )
   expect_lt(
-    abs(as.numeric(job[["completed_at"]]) - as.numeric(run_finished)),
+    abs(as.numeric(job[["ended_at"]]) - as.numeric(run_finished)),
     1e-3
   )
-  # Not "now": the original run predates this test's job.load call.
-  expect_true(job[["completed_at"]] < Sys.time())
+  # The run finished before the job.load call.
+  expect_true(job[["ended_at"]] < Sys.time())
 })
 
 test_that("job.load round-trips through job.save", {
@@ -916,8 +918,7 @@ test_that("job.load rejects a valid .rds that is not a Supervised object", {
 #' A resampled (`SupervisedRes`) fit, trained directly rather than through
 #' the wire's single-fit `train` RPC -- `outer_resampling_config` is what
 #' turns a `train()` outcome into a `SupervisedRes`, and every downstream
-#' slice in `serial.R` already accepts this shape alongside a plain
-#' `Supervised` fit, so `job.load` should too.
+#' slice in `serial.R` accepts it, as does `job.load`.
 train_glm_res_result <- function() {
   skip_if_not_installed("rtemis")
   set.seed(2026L)
@@ -947,7 +948,7 @@ test_that("job.load registers an uploaded SupervisedRes result as a complete job
   )
   expect_true(resp[["ok"]])
   job_id <- resp[["result"]][["job_id"]]
-  expect_equal(resp[["result"]][["status"]], "complete")
+  expect_equal(resp[["result"]][["status"]], "completed")
 
   result <- dispatch_request(
     conn,
@@ -962,9 +963,8 @@ test_that("job.load registers an uploaded SupervisedRes result as a complete job
 # job.load.begin / chunk / end / cancel --------------------------------------
 #
 # The single-shot job.load path closes the connection with code 1009
-# ("message too large") once a real fitted model exceeds a WebSocket frame --
-# observed against an actual .rds saved from R, not just a hypothesis. These
-# exercise the chunked alternative a client falls back to.
+# ("message too large") when a model exceeds a WebSocket frame. These tests
+# cover the chunked path.
 
 test_that("job.load.begin / chunk / end registers a chunked upload as a job", {
   clear_sessions()
@@ -1022,7 +1022,7 @@ test_that("job.load.begin / chunk / end registers a chunked upload as a job", {
   expect_true(end[["ok"]])
   job_id <- end[["result"]][["job_id"]]
   expect_match(job_id, "^job-")
-  expect_equal(end[["result"]][["status"]], "complete")
+  expect_equal(end[["result"]][["status"]], "completed")
   expect_equal(end[["result"]][["type"]], "train")
 
   # Converges on the same finalization as the single-shot path -- served
@@ -1121,7 +1121,7 @@ test_that("job.load.cancel drops a pending chunked model upload", {
   expect_true(cancelled[["ok"]])
   expect_true(cancelled[["result"]][["cancelled"]])
 
-  # Gone: job.load.end on the cancelled upload_id now fails not_found.
+  # job.load.end on the canceled upload_id fails with not_found.
   end <- dispatch_request(
     conn,
     make_request("job.load.end", params = list(upload_id = uid)),
@@ -1158,7 +1158,7 @@ test_that("method table now exposes all wire methods", {
     "train",
     "job.list",
     "job.status",
-    "job.cancel",
+    "job.abort",
     "job.result",
     "job.delete",
     "job.save",

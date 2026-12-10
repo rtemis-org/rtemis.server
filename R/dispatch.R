@@ -1,7 +1,9 @@
+# dispatch.R
+# ::rtemis.server::
 # 2026- EDG rtemis.org
 
-# Method dispatch table and request handlers for rtemislive. See
-# specs/rtemislive.md paragraph 5 (sessions) and paragraph 6 (methods).
+# Method dispatch table and request handlers for rtemislive.
+# spec: rtemislive.md 5 (sessions) and 6 (methods)
 #
 # This file contains:
 #
@@ -13,9 +15,8 @@
 # - Session-level handlers: `session.list`, `session.create`,
 #   `session.join`, `session.detach`, `session.rename`, `session.delete`,
 #   `session.info`
-#
-# Data and job handlers (data.*, train, job.*) live in a follow-up
-# turn and will plug into the same table.
+# - Data handlers (`data.*`) and job handlers (`train`, `decomp`, `cluster`,
+#   `job.*`)
 
 # %% Connection state --------------------------------------------------------
 
@@ -35,20 +36,21 @@ new_connection_id <- function() {
 
 #' Create a new connection state object
 #'
-#' Connections are plain envs (mutable state). `send_raw` is an injectable
-#' closure the host event loop installs to deliver outbound frames on the
-#' underlying nanonext stream. In tests it can be `NULL` (handlers don't
-#' use it directly - they return the response envelope to the caller).
+#' Connections are plain envs (mutable state). `send_raw` and `close_socket`
+#' are the closures over the WebSocket that `open_connection()` installs.
+#' Handlers return the response envelope to the caller and use neither, so
+#' tests may leave them `NULL`.
 #'
-#' @param id Character scalar or `NULL`: Auto-generated if omitted.
-#' @param send_raw Function or `NULL`: Sends a raw vector on the wire.
+#' @param id Optional Character: Connection id. If `NULL`, one is generated.
+#' @param send_raw Optional Function: Sends a raw vector on the wire.
+#' @param close_socket Optional Function: Closes the WebSocket.
 #'
 #' @return Connection env.
 #'
 #' @author EDG
 #' @keywords internal
 #' @noRd
-new_connection <- function(id = NULL, send_raw = NULL) {
+new_connection <- function(id = NULL, send_raw = NULL, close_socket = NULL) {
   c_env <- new.env(parent = emptyenv())
   c_env[["id"]] <- if (is.null(id)) new_connection_id() else id
   c_env[["authed"]] <- FALSE
@@ -56,9 +58,11 @@ new_connection <- function(id = NULL, send_raw = NULL) {
   c_env[["created_at"]] <- Sys.time()
   c_env[["last_seen"]] <- Sys.time()
   c_env[["auth_attempts"]] <- 0L
+  c_env[["unauthed_seconds"]] <- 0
   c_env[["close_after_response"]] <- FALSE
-  c_env[["buffer"]] <- raw(0L)
+  c_env[["closed"]] <- FALSE
   c_env[["send_raw"]] <- send_raw
+  c_env[["close_socket"]] <- close_socket
   c_env
 }
 
@@ -101,12 +105,9 @@ connection_session <- function(conn) {
 #' Default server state object
 #'
 #' An environment (reference semantics) holding the server's mutable
-#' state: configuration knobs the dispatcher reads, the connection
-#' registry, timer state, and handles to the WS listener and progress
-#' pull socket.
-#'
-#' Tests construct this directly; the real `serve()` builds
-#' it once at startup and feeds the same env to every tick of the loop.
+#' state: configuration the dispatcher reads, the connection registry, timer
+#' state, and handles to the listener and the progress pull socket. `serve()`
+#' builds one per run.
 #'
 #' @param token Character. Expected auth token.
 #' @param origins Character vector. Allowed WS origins.
@@ -146,10 +147,19 @@ new_server_state <- function(
   e[["data_ttl"]] <- data_ttl
   e[["gc_interval"]] <- gc_interval
   e[["started_at"]] <- started_at
-  # Mutable loop state - initialised by the loop, not the dispatcher.
   e[["connections"]] <- new.env(parent = emptyenv()) # conn_id -> conn env
-  e[["ws_listener"]] <- NULL
+  # Resources created by `serve()` and released by `stop_server()`.
+  e[["http"]] <- NULL
   e[["progress_sock"]] <- NULL
+  e[["cancel_tick"]] <- NULL
+  e[["dialog"]] <- NULL
+  e[["workers_started"]] <- FALSE
+  e[["running"]] <- FALSE
+  # Daemon supervision (`replace_daemons()`).
+  e[["n_daemons"]] <- NULL
+  e[["daemons_ready"]] <- FALSE
+  e[["replacements"]] <- list()
+  # Timers.
   e[["last_heartbeat"]] <- started_at
   e[["last_gc"]] <- started_at
   e[["stop_requested"]] <- FALSE
@@ -183,8 +193,28 @@ dispatch_request <- function(conn, frame, server) {
   req_id <- header[["id"]]
   if (is.null(req_id)) {
     req_id <- NA_character_
+  } else if (
+    !is.character(req_id) ||
+      length(req_id) != 1L ||
+      nchar(req_id, type = "bytes") > .RTEMISLIVE_ID_MAX
+  ) {
+    return(make_error(
+      NA_character_,
+      "malformed_frame",
+      paste0(
+        "`id` must be a string of at most ",
+        .RTEMISLIVE_ID_MAX,
+        " bytes."
+      )
+    ))
   }
   method <- header[["method"]]
+  # Before authentication only `auth` is read. The message is fixed: one that
+  # repeats the request would let a client without the token choose how many
+  # bytes the server sends it.
+  if (!isTRUE(conn[["authed"]]) && !identical(method, "auth")) {
+    return(make_error(req_id, "unauthorized", "Authenticate first."))
+  }
   if (is.null(method) || !is.character(method) || length(method) != 1L) {
     return(make_error(
       req_id,
@@ -202,10 +232,16 @@ dispatch_request <- function(conn, frame, server) {
     ))
   }
 
-  # Requirement gates
-  if ("authed" %in% entry$requires && !isTRUE(conn[["authed"]])) {
-    return(make_error(req_id, "unauthorized", "Authenticate first."))
+  params <- header[["params"]]
+  if (!is.null(params) && !is.list(params)) {
+    return(make_error(
+      req_id,
+      "invalid_params",
+      "`params` must be a JSON object."
+    ))
   }
+
+  # Session requirements. Authentication is checked above, for every method.
   if ("attached" %in% entry$requires && is.null(conn[["session_id"]])) {
     return(make_error(
       req_id,
@@ -242,7 +278,7 @@ dispatch_request <- function(conn, frame, server) {
       make_error(req_id, "invalid_params", conditionMessage(e))
     },
     # The only arm carrying structured data. A refused run has findings to
-    # report -- each with a code, plain-language text, evidence and where one
+    # report -- each with a code, plain-language text, evidence, and where one
     # exists a patch that fixes it -- and a caller made to parse them back out
     # of a sentence cannot act on them.
     rtemislive_invalid_config = function(e) {
@@ -256,11 +292,20 @@ dispatch_request <- function(conn, frame, server) {
     rtemislive_not_found = function(e) {
       make_error(req_id, "not_found", conditionMessage(e))
     },
+    rtemislive_payload_too_large = function(e) {
+      make_error(req_id, "payload_too_large", conditionMessage(e))
+    },
     rtemislive_too_many = function(e) {
       make_error(req_id, "too_many", conditionMessage(e))
     },
     rtemislive_too_many_sessions = function(e) {
       make_error(req_id, "too_many", conditionMessage(e))
+    },
+    rtemislive_busy = function(e) {
+      make_error(req_id, "busy", conditionMessage(e))
+    },
+    rtemislive_unavailable = function(e) {
+      make_error(req_id, "unavailable", conditionMessage(e))
     },
     error = function(e) {
       make_error(req_id, "internal_error", conditionMessage(e))
@@ -275,8 +320,9 @@ dispatch_request <- function(conn, frame, server) {
 #'
 #' Validates the supplied token against the server's expected token using
 #' the constant-time `check_token()`. On success, sets `conn$authed`.
-#' Three failed attempts mark the connection for closure
-#' (`conn$close_after_response`).
+#' The last allowed failed attempt marks the connection for closure
+#' (`conn$close_after_response`), which `handle_message()` carries out after
+#' sending the response.
 #'
 #' @param conn,frame,server Standard handler triple.
 #'
@@ -289,17 +335,19 @@ handle_auth <- function(conn, frame, server) {
   req_id <- frame[["header"]][["id"]] %||% NA_character_
   params <- frame[["header"]][["params"]] %||% list()
   presented <- params[["token"]]
-  if (!check_token(presented %||% "", server[["token"]] %||% "")) {
+  if (!check_token(presented, server[["token"]])) {
     conn[["auth_attempts"]] <- conn[["auth_attempts"]] + 1L
     rtemis.core::warn(
       "Auth failed for ",
       conn[["id"]],
       " (attempt ",
       conn[["auth_attempts"]],
-      "/3).",
+      "/",
+      .RTEMISLIVE_AUTH_ATTEMPTS,
+      ").",
       package = "rtemis.server"
     )
-    if (conn[["auth_attempts"]] >= 3L) {
+    if (conn[["auth_attempts"]] >= .RTEMISLIVE_AUTH_ATTEMPTS) {
       conn[["close_after_response"]] <- TRUE
     }
     return(make_error(req_id, "unauthorized", "Invalid token."))
@@ -368,27 +416,19 @@ handle_info <- function(conn, frame, server) {
 }
 
 
-#' Return the current mirai daemon count, or 0 if mirai isn't loaded
+#' Number of daemons connected to the server's compute profile
+#'
+#' @return Integer scalar.
 #'
 #' @author EDG
 #' @keywords internal
 #' @noRd
 daemon_count <- function() {
-  if (!requireNamespace("mirai", quietly = TRUE)) {
-    return(0L)
-  }
-  status <- tryCatch(mirai::status(), error = function(e) NULL)
-  if (is.null(status)) {
-    return(0L)
-  }
-  d <- status[["daemons"]]
-  if (is.null(d)) {
-    return(0L)
-  }
-  if (is.matrix(d) || is.data.frame(d)) {
-    return(nrow(d))
-  }
-  length(d)
+  status <- tryCatch(
+    mirai::status(.compute = .RTEMISLIVE_COMPUTE),
+    error = function(e) NULL
+  )
+  as.integer(status[["connections"]] %||% 0L)
 }
 
 
@@ -421,7 +461,7 @@ daemon_count <- function() {
 
 #' `algorithms` handler
 #'
-#' Returns the catalogue of supervised learning algorithms. Each entry:
+#' Returns the catalog of supervised learning algorithms. Each entry:
 #' `{ name, description, supports_classification, supports_regression,
 #' supports_survival }`. Each algorithm's hyperparameters are declared by its
 #' published schema.
@@ -452,7 +492,7 @@ handle_algorithms <- function(conn, frame, server) {
 
 #' `decomp.algorithms` handler
 #'
-#' Returns the catalogue of decomposition algorithms. Each entry:
+#' Returns the catalog of decomposition algorithms. Each entry:
 #' `{ name, description, applicable }`, where `applicable` is `TRUE` when the
 #' algorithm's fitted transform can be applied to new data (the requirement for
 #' use as a `train()` `decomposition_config`). Each algorithm's settings are
@@ -482,7 +522,7 @@ handle_decomp_algorithms <- function(conn, frame, server) {
 
 #' `cluster.algorithms` handler
 #'
-#' Returns the catalogue of clustering algorithms. Each entry:
+#' Returns the catalog of clustering algorithms. Each entry:
 #' `{ name, description }`. Each algorithm's settings are declared by its
 #' published schema. Parallel to `handle_decomp_algorithms()`.
 #'
@@ -510,7 +550,7 @@ handle_cluster_algorithms <- function(conn, frame, server) {
 #' before it could show the user why their plan will not run.
 #'
 #' The whole check is `rtemis::validate_config()`. This handler translates the
-#' wire and nothing else, which is two things: the frame decodes with
+#' wire alone, in two steps: the frame decodes with
 #' `simplifyVector = FALSE`, so JSON arrays arrive as lists of length-1 atomics
 #' (`.collapse_scalar_lists()`); and `schema_id` travels beside the config
 #' rather than inside it, so it is spliced back in as the `$schema` the config
@@ -697,7 +737,8 @@ handle_session_rename <- function(conn, frame, server) {
 
 #' `session.delete` handler
 #'
-#' Deletes the connection's currently attached session and detaches.
+#' Deletes the connection's session: stops its unfinished jobs and detaches
+#' every connection attached to it.
 #'
 #' @author EDG
 #' @keywords internal
@@ -712,6 +753,13 @@ handle_session_delete <- function(conn, frame, server) {
     )
   }
   sid <- s[["id"]]
+  stop_session_jobs(s)
+  for (cid in s[["connections"]]) {
+    peer <- server[["connections"]][[cid]]
+    if (!is.null(peer)) {
+      peer[["session_id"]] <- NULL
+    }
+  }
   delete_session(sid)
   conn[["session_id"]] <- NULL
   make_response(req_id, list(deleted = TRUE, session_id = sid))
@@ -791,7 +839,8 @@ handle_data_upload_begin <- function(conn, frame, server) {
     s,
     name = params[["name"]],
     total_bytes = params[["total_bytes"]],
-    n_chunks = params[["n_chunks"]]
+    n_chunks = params[["n_chunks"]],
+    connection_id = conn[["id"]]
   )
   make_response(req_id, list(upload_id = upload_id))
 }
@@ -931,19 +980,18 @@ handle_data_delete <- function(conn, frame, server) {
 #' `train` handler
 #'
 #' Submits a supervised-learning job. Hands the wire params to
-#' `build_super_config()` — which delegates to rtemis's own config
-#' reconstructor and binds the in-memory data resolved from `data_handle` —
+#' `build_super_config()` -- which delegates to rtemis's own config
+#' reconstructor and binds the in-memory data resolved from `data_handle` --
 #' then dispatches through `train()`.
 #'
 #' Wire params mirror `SuperConfig`'s properties one for one, so the block
 #' shapes are documented by the schemas at schema.rtemis.org rather than
 #' restated here. All optional except `data_handle`:
 #'
-#' - `data_handle` - id of a previously-uploaded dataset on this session
+#' - `data_handle` - id of a dataset uploaded to this session
 #' - `algorithm` - character, see `algorithms` method. Omit it when
 #'   `hyperparameters` is a variants set, which names the algorithm inside each
-#'   variant, or when no learner is being named at all and rtemis's default
-#'   should apply.
+#'   variant, or when no learner is named, which selects rtemis's default.
 #' - `hyperparameters` - flat `name -> value` map beside a top-level
 #'   `algorithm`, the config shape `{ algorithm, ...settings }` with the name
 #'   inside it, or the variants set `{ variants: { <name>: { algorithm,
@@ -965,9 +1013,8 @@ handle_data_delete <- function(conn, frame, server) {
 #'
 #' Findings that do not stop the run travel with the accepted job as
 #' `diagnostics`, so a warning reaches the submitter instead of only the daemon
-#' log. `train()` checks a `SuperConfigLive` again on the other side -- that is
-#' the type's own guarantee rather than this handler's, and is what makes "no
-#' run reaches R unchecked" true of every submitter and not just this one.
+#' log. `train()` checks a `SuperConfigLive` again on the daemon, whichever
+#' submitter built it.
 #'
 #' @author EDG
 #' @keywords internal
@@ -984,12 +1031,8 @@ handle_train <- function(conn, frame, server) {
   # `train()` has its own default, so "unset" means "rtemis chooses" exactly as
   # it does for every other block.
   #
-  # This handler used to require `algorithm`, which made two of the three
-  # unsubmittable: a caller holding a schema-valid config had nothing to put
-  # here, and one that sent an empty string to get past the check was refused
-  # much later by a message naming a learner nobody had written. Nothing is
-  # lost by dropping the check -- a misspelled key is caught by
-  # `.list_to_SuperConfig()`, which rejects anything it does not model.
+  # A misspelled key is caught by `.list_to_SuperConfig()`, which rejects a key
+  # it does not model.
   if (is.null(data_handle)) {
     rtemis.core::abort(
       "`data_handle` is required.",
@@ -1046,11 +1089,11 @@ handle_train <- function(conn, frame, server) {
   )
 
   resp <- list(job_id = job[["id"]], status = job[["status"]])
-  if (identical(job[["status"]], "queued")) {
+  if (identical(job[["status"]], "pending")) {
     resp[["queue_position"]] <- job_queue_position(job)
   }
   # Always present, empty when the config is clean: a caller reading
-  # `length()` should not have to tell an absent field from an empty one.
+  # `length()` reads one field either way.
   resp[["diagnostics"]] <- findings
   make_response(req_id, resp)
 }
@@ -1060,13 +1103,13 @@ handle_train <- function(conn, frame, server) {
 #'
 #' `decomp` and `cluster` are the same job: resolve the algorithm, optionally
 #' subset the dataset to a feature list, build the algorithm's config from the
-#' wire params, and submit. Only the algorithm catalogue and the rtemis entry
+#' wire params, and submit. Only the algorithm catalog and the rtemis entry
 #' point differ, so both live here and `handle_decomp()` / `handle_cluster()`
 #' are one line each.
 #'
 #' Wire params (all optional except `data_handle`, `algorithm`):
 #'
-#' - `data_handle` - id of a previously-uploaded dataset on this session
+#' - `data_handle` - id of a dataset uploaded to this session
 #' - `algorithm` - character, one of `<kind>.algorithms`
 #' - `hyperparameters` - flat `name -> value` map accepted by `setup_<Algo>()`.
 #'   A canonical `DecompositionConfig` / `ClusteringConfig` carries the same
@@ -1095,7 +1138,7 @@ handle_unsupervised <- function(conn, frame, server, kind) {
     )
   }
 
-  # Normalizes casing and rejects anything not in the catalogue.
+  # Normalizes casing and rejects anything not in the catalog.
   alg_name <- tryCatch(
     spec[["get_name"]](algorithm),
     error = function(e) {
@@ -1111,7 +1154,7 @@ handle_unsupervised <- function(conn, frame, server, kind) {
 
   # The wire sends the form's flat name -> value map as `hyperparameters`; a
   # canonical config carries the same map as siblings of `algorithm`, which
-  # the catalogue lookup above has already consumed. `.drop_meta_keys()`
+  # the catalog lookup above has already consumed. `.drop_meta_keys()`
   # strips `$`-prefixed document metadata (`$schema`) that a config lifted from
   # a schema.rtemis.org file carries; any other unknown key still errors.
   hp <- params[["hyperparameters"]] %||% list()
@@ -1133,7 +1176,7 @@ handle_unsupervised <- function(conn, frame, server, kind) {
   )
 
   # No `progress` callback: neither entry point has fold-boundary checkpoints.
-  # The daemon-side msg sink (set up by `init_daemon_progress`) still ships
+  # The daemon-side msg sink (set up by `.ensure_daemon_sink()`) still ships
   # every internal `msg()` call (data summary, "Decomposing with PCA...",
   # outro) as a progress envelope, so the browser gets inline status without
   # any per-handler wiring.
@@ -1147,7 +1190,7 @@ handle_unsupervised <- function(conn, frame, server, kind) {
   )
 
   resp <- list(job_id = job[["id"]], status = job[["status"]])
-  if (identical(job[["status"]], "queued")) {
+  if (identical(job[["status"]], "pending")) {
     resp[["queue_position"]] <- job_queue_position(job)
   }
   make_response(req_id, resp)
@@ -1162,7 +1205,9 @@ handle_unsupervised <- function(conn, frame, server, kind) {
 unsupervised_kinds <- list(
   decomp = list(
     label = "decomposition",
-    get_name = rtemis::.get_decom_name,
+    # A wrapper resolves the function in the installed rtemis. A bare reference
+    # here would store the function found when this package was built.
+    get_name = function(algorithm) rtemis::.get_decom_name(algorithm),
     # The canonical wire reader, not `setup_<Algo>()` directly: it rebuilds an
     # object-valued setting from the class declaration, so a config whose
     # settings nest (a criterion, an approximation) reads the same here as
@@ -1179,7 +1224,7 @@ unsupervised_kinds <- list(
   ),
   cluster = list(
     label = "clustering",
-    get_name = rtemis::.get_clust_name,
+    get_name = function(algorithm) rtemis::.get_clust_name(algorithm),
     read = function(alg_name, settings) {
       rtemis::.list_to_ClusteringConfig(c(list(algorithm = alg_name), settings))
     },
@@ -1295,12 +1340,16 @@ handle_job_status <- function(conn, frame, server) {
 }
 
 
-#' `job.cancel` handler
+#' `job.abort` handler
+#'
+#' Replies with the job's summary after the request: `aborted` for a job that
+#' was pending, `running` with `abort_requested_at` for a running one, and the
+#' end status of a job that had ended.
 #'
 #' @author EDG
 #' @keywords internal
 #' @noRd
-handle_job_cancel <- function(conn, frame, server) {
+handle_job_abort <- function(conn, frame, server) {
   req_id <- frame[["header"]][["id"]] %||% NA_character_
   params <- frame[["header"]][["params"]] %||% list()
   job_id <- params[["job_id"]]
@@ -1311,8 +1360,7 @@ handle_job_cancel <- function(conn, frame, server) {
     )
   }
   s <- connection_session(conn)
-  cancelled <- cancel_job(s, job_id)
-  make_response(req_id, list(cancelled = cancelled))
+  make_response(req_id, job_summary(abort_job(s, job_id, cause = "request")))
 }
 
 
@@ -1323,14 +1371,14 @@ handle_job_cancel <- function(conn, frame, server) {
 #' - `summary`: lightweight JSON envelope - `to_json(result)` with the
 #'   heavy tabular fields (`varimp`, `varimp_per_resample`, per-resample
 #'   `res_metrics`) stripped. Use the dedicated slices below for those.
-#' - `raw`: full `to_json(result)` JSON, no stripping (debug / escape
-#'   hatch - may be very large for resampled fits or wide varimp).
+#' - `raw`: full `to_json(result)` JSON, for debugging. Its size grows with the
+#'   number of resamples and of variables.
 #' - `record`: the rtemis run record (`rtemis::record()`) as JSON, validating
 #'   against `https://schema.rtemis.org/<family>/v1/record.json`: every config
 #'   field with the origin it came from, the values each fold resolved, the
 #'   tuning grid, and provenance (versions, platform, timing, data
 #'   fingerprints). Where `summary` says what the result *is*, this says what
-#'   the run *did*. Returned bare so the client can copy, download and validate
+#'   the run *did*. Returned bare so the client can copy, download, and validate
 #'   the document as-is; when there is no record to give, a small
 #'   `{available: false, reason}` pointer instead (`reason` is `unsupported`,
 #'   `no_input_config`, or `too_large`).
@@ -1341,19 +1389,30 @@ handle_job_cancel <- function(conn, frame, server) {
 #'   `variables` is the number of ranked variables of each measure before the
 #'   cut.
 #' - `predictions`: small JSON pointer + Arrow IPC of the long-format
-#'   predictions table.
+#'   predictions table, every case of every sample and resample. An error with
+#'   code `payload_too_large` when it does not fit a frame.
+#' - `observed_predicted`: for a regression result, what an
+#'   observed-versus-predicted plot draws, from
+#'   `rtemis::observed_predicted_table()`. Arrow IPC of the points (`split`,
+#'   `observed`, `predicted`), and a JSON pointer with `samples`, one record per
+#'   sample (`n`, `n_missing`, `n_points`, the line's `intercept`, `slope`,
+#'   `sigma`, and `rsq`, and the ranges), `fits`, the line and its band per
+#'   sample, and `max_points`, `seed`, and `method`, how the points were chosen.
+#'   `samples` and `fits` come from every case. The optional `max_points` and
+#'   `seed` parameters set the selection. Empty pointer otherwise.
 #' - `roc`: small JSON pointer + Arrow IPC of the long-format ROC-curve
-#'   table (`split`, `class`, `fold`, `fpr`, `tpr`, `auc`) for classification
-#'   fits, computed by `rtemis::roc_curve`; `fold` is `"aggregate"` for the
-#'   pooled curve and per-resample labels otherwise. Empty pointer otherwise.
+#'   table (`split`, `class`, `fold`, `fpr`, `tpr`, `auc`, `n_vertices`) for
+#'   classification
+#'   fits, from `rtemis::roc_table`; `fold` is `"aggregate"` for the pooled
+#'   curve and per-resample labels otherwise. Empty pointer otherwise.
+#' - `pr`: as `roc`, for the precision-recall table (`split`, `class`, `fold`,
+#'   `recall`, `precision`, `ap`, `prevalence`) from `rtemis::pr_table`.
 #' - `session`: small JSON pointer + Arrow IPC of the execution-timeline
 #'   table (`label`, `start`, `end`, `kind`, `status`, `failed`, `tip`) built
 #'   by `rtemis::session_timeline` from the model's observability session;
 #'   the pointer carries a `colors` map (`kind` -> hex fill, from
 #'   `rtemis::session_kind_colors`). Empty pointer when the result has no
 #'   recorded session (non-supervised results, or models from older rtemis).
-#' - `metrics`: structured JSON for `metrics_training` /
-#'   `metrics_validation` / `metrics_test`.
 #' - `review`, `writeup`: `{markdown}`, the Markdown of `rtemis::review()` or
 #'   `rtemis::writeup()` of a supervised result, rendered by
 #'   `rtemis::to_markdown()`.
@@ -1384,7 +1443,7 @@ handle_job_result <- function(conn, frame, server) {
     )
   }
 
-  if (!identical(job[["status"]], "complete")) {
+  if (!identical(job[["status"]], "completed")) {
     rtemis.core::abort(
       paste0(
         "Job status is `",
@@ -1459,9 +1518,51 @@ handle_job_result <- function(conn, frame, server) {
       payload
     ))
   }
-  if (slice == "roc") {
-    roc_dt <- roc_table(result)
-    if (is.null(roc_dt) || NROW(roc_dt) == 0L) {
+  if (slice == "observed_predicted") {
+    max_points <- params[["max_points"]] %||% .OBSERVED_PREDICTED_POINTS
+    seed <- params[["seed"]] %||% .OBSERVED_PREDICTED_SEED
+    check_wire_whole(max_points, "max_points")
+    check_wire_whole(seed, "seed")
+    if (max_points < 2 || max(max_points, seed) > .Machine[["integer.max"]]) {
+      rtemis.core::abort(
+        "`max_points` must be at least 2, and `max_points` and `seed` at most ",
+        .Machine[["integer.max"]],
+        ".",
+        class = "rtemislive_invalid_params"
+      )
+    }
+    parts <- observed_predicted_parts(
+      result,
+      max_points = as.integer(max_points),
+      seed = as.integer(seed)
+    )
+    if (is.null(parts)) {
+      # Not a regression model: empty pointer, as for `roc`.
+      return(make_response(
+        req_id,
+        list(rows = 0L, cols = 0L, columns = list(), format = "arrow-ipc")
+      ))
+    }
+    points <- parts[["points"]]
+    return(make_response_payload(
+      req_id,
+      list(
+        rows = NROW(points),
+        cols = NCOL(points),
+        columns = names(points),
+        format = "arrow-ipc",
+        samples = parts[["samples"]],
+        fits = parts[["fits"]],
+        max_points = as.integer(max_points),
+        seed = as.integer(seed),
+        method = "random"
+      ),
+      encode_arrow_ipc(points)
+    ))
+  }
+  if (slice %in% c("roc", "pr")) {
+    curve_dt <- if (slice == "roc") roc_table(result) else pr_table(result)
+    if (is.null(curve_dt) || NROW(curve_dt) == 0L) {
       # Not a classification fit, or no predicted probabilities: empty
       # pointer (no payload) so the client distinguishes it from an error.
       return(make_response(
@@ -1469,14 +1570,15 @@ handle_job_result <- function(conn, frame, server) {
         list(rows = 0L, cols = 0L, columns = list(), format = "arrow-ipc")
       ))
     }
-    payload <- encode_arrow_ipc(roc_dt)
+    payload <- encode_arrow_ipc(curve_dt)
     return(make_response_payload(
       req_id,
       list(
-        rows = NROW(roc_dt),
-        cols = NCOL(roc_dt),
-        columns = names(roc_dt),
-        format = "arrow-ipc"
+        rows = NROW(curve_dt),
+        cols = NCOL(curve_dt),
+        columns = names(curve_dt),
+        format = "arrow-ipc",
+        max_points = .CURVE_POINTS
       ),
       payload
     ))
@@ -1514,21 +1616,6 @@ handle_job_result <- function(conn, frame, server) {
       req_id,
       list(markdown = report_markdown(result, slice))
     ))
-  }
-  if (slice == "metrics") {
-    if (!inherits(result, "rtemis::Supervised")) {
-      rtemis.core::abort(
-        "`metrics` slice requires a `Supervised` result.",
-        class = "rtemislive_invalid_params"
-      )
-    }
-    # A model stores metrics for exactly the samples it stores predictions for.
-    samples <- unique(rtemis::get_predictions(result)[["sample"]])
-    out <- lapply(
-      stats::setNames(nm = samples),
-      function(s) to_json(rtemis::get_metrics(result, s))
-    )
-    return(make_response(req_id, out))
   }
   if (slice == "transformed") {
     if (!inherits(result, "rtemis::Decomposition")) {
@@ -1614,8 +1701,9 @@ handle_job_result <- function(conn, frame, server) {
     paste0(
       "Unsupported slice `",
       slice,
-      "`. Use `summary`, `raw`, `record`, `varimp`, `predictions`, `roc`, ",
-      "`session`, `metrics`, `review`, `writeup`, `transformed`, `loadings`, ",
+      "`. Use `summary`, `raw`, `record`, `varimp`, `predictions`, ",
+      "`observed_predicted`, `roc`, `pr`, ",
+      "`session`, `review`, `writeup`, `transformed`, `loadings`, ",
       "or `assignments`."
     ),
     class = "rtemislive_invalid_params"
@@ -1654,12 +1742,9 @@ handle_job_delete <- function(conn, frame, server) {
 #' than a parallel implementation of the slicing logic those already have.
 #' See `load_model_job()` for the read, validate, and register.
 #'
-#' Single-shot: the whole `.rds` in one frame. Large enough to exceed a
-#' WebSocket frame -- confirmed in practice, not just in principle -- and the
-#' connection closes with code 1009 before this handler ever runs; a client
-#' that cannot bound a model's size in advance should use `job.load.begin` /
-#' `.chunk` / `.end` instead, mirroring `data.upload`'s own two paths for the
-#' same reason.
+#' The whole `.rds` travels in one frame. A frame larger than the limit of
+#' nanonext closes the connection with code 1009 before this handler runs;
+#' `job.load.begin`, `.chunk`, and `.end` take a model of any size.
 #'
 #' @author EDG
 #' @keywords internal
@@ -1709,7 +1794,8 @@ handle_job_load_begin <- function(conn, frame, server) {
     s,
     name = params[["name"]],
     total_bytes = params[["total_bytes"]],
-    n_chunks = params[["n_chunks"]]
+    n_chunks = params[["n_chunks"]],
+    connection_id = conn[["id"]]
   )
   make_response(req_id, list(upload_id = upload_id))
 }
@@ -1754,9 +1840,8 @@ handle_job_load_chunk <- function(conn, frame, server) {
 #'
 #' Reassembles the chunks (`assemble_chunked_upload`, shared with
 #' `end_upload`) and finalizes into a job exactly as `handle_job_load` does
-#' for the single-shot path (`load_model_job`) -- the two ways of getting the
-#' bytes here converge on one finalization, so a rejection means the same
-#' thing whichever path a client used.
+#' for a model in one frame (`load_model_job()`), so both paths reject the same
+#' objects with the same errors.
 #'
 #' @author EDG
 #' @keywords internal
@@ -1840,7 +1925,7 @@ handle_job_save <- function(conn, frame, server) {
       class = "rtemislive_not_found"
     )
   }
-  if (!identical(job[["status"]], "complete")) {
+  if (!identical(job[["status"]], "completed")) {
     rtemis.core::abort(
       paste0(
         "Job status is `",
@@ -1880,8 +1965,8 @@ handle_job_save <- function(conn, frame, server) {
   ) {
     filename <- paste0(job[["type"]] %||% "rtemis_object", "_", job_id)
   }
-  # `basename()` strips any directory components a client might smuggle into
-  # `filename`, keeping the write confined to the requested `dir`.
+  # `basename()` strips the directory components of `filename`, so the file
+  # is written in `dir`.
   filename <- basename(filename)
   if (!grepl("\\.rds$", filename, ignore.case = TRUE)) {
     filename <- paste0(filename, ".rds")
@@ -1900,87 +1985,12 @@ handle_job_save <- function(conn, frame, server) {
 }
 
 
-#' Open a native OS directory picker and return the chosen path
-#'
-#' The rtemis server runs on the user's own machine, so it can present a
-#' native folder chooser (Finder on macOS, the shell picker on Windows,
-#' `zenity` on Linux). Returns the selected directory, or `NULL` if the
-#' dialog was cancelled or no picker is available. The call blocks the
-#' server loop while the dialog is open; this is acceptable for the local
-#' single-user case.
-#'
-#' @param prompt Character scalar shown in the dialog title.
-#'
-#' @return Character scalar path, or `NULL`.
-#'
-#' @author EDG
-#' @keywords internal
-#' @noRd
-choose_directory <- function(prompt = "Select a folder") {
-  os <- Sys.info()[["sysname"]]
-  path <- tryCatch(
-    suppressWarnings({
-      if (identical(os, "Darwin")) {
-        script <- sprintf(
-          'POSIX path of (choose folder with prompt "%s")',
-          gsub('"', "", prompt, fixed = TRUE)
-        )
-        system2(
-          "osascript",
-          c("-e", shQuote(script)),
-          stdout = TRUE,
-          stderr = FALSE
-        )
-      } else if (identical(os, "Windows")) {
-        utils::choose.dir(caption = prompt)
-      } else {
-        system2(
-          "zenity",
-          c("--file-selection", "--directory", paste0("--title=", prompt)),
-          stdout = TRUE,
-          stderr = FALSE
-        )
-      }
-    }),
-    error = function(e) NULL
-  )
-  if (length(path) == 0L) {
-    return(NULL)
-  }
-  path <- trimws(path[[1L]])
-  if (is.na(path) || !nzchar(path)) {
-    return(NULL)
-  }
-  path
-}
-
-
-#' `dialog.choose_dir` handler
-#'
-#' Pops a native directory chooser on the server machine and returns the
-#' selected path (or `cancelled = TRUE`). Used by the client to populate a
-#' save destination without the user typing a path.
-#'
-#' @author EDG
-#' @keywords internal
-#' @noRd
-handle_choose_dir <- function(conn, frame, server) {
-  req_id <- frame[["header"]][["id"]] %||% NA_character_
-  params <- frame[["header"]][["params"]] %||% list()
-  prompt <- params[["prompt"]] %||% "Select a folder"
-  path <- choose_directory(prompt)
-  if (is.null(path)) {
-    return(make_response(req_id, list(cancelled = TRUE)))
-  }
-  make_response(req_id, list(path = path, cancelled = FALSE))
-}
-
-
 # %% Method table ------------------------------------------------------------
 
 # Entries: list(handler = fn, requires = character[])
-# Requirements: "authed" (auth must have succeeded), "attached" (a
-# session is currently attached), "unattached" (no session attached).
+# Requirements: "authed" (auth must have succeeded, as for every method except
+# `auth`), "attached" (a session is currently attached), "unattached" (no session
+# attached).
 .METHOD_TABLE <- list(
   "auth" = list(
     handler = handle_auth,
@@ -2092,8 +2102,8 @@ handle_choose_dir <- function(conn, frame, server) {
     handler = handle_job_status,
     requires = c("authed", "attached")
   ),
-  "job.cancel" = list(
-    handler = handle_job_cancel,
+  "job.abort" = list(
+    handler = handle_job_abort,
     requires = c("authed", "attached")
   ),
   "job.result" = list(

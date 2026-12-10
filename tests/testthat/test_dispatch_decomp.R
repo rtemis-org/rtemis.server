@@ -16,7 +16,7 @@ library(data.table)
 
 # File-level: ensure a daemon pool is available for the job-flow tests.
 if (!isTRUE(getOption("rtemislive.test_daemons_started"))) {
-  mirai::daemons(2L)
+  mirai::daemons(2L, .compute = .RTEMISLIVE_COMPUTE)
   options(rtemislive.test_daemons_started = TRUE)
 }
 
@@ -143,7 +143,7 @@ test_that("decomp + job.status + job.result happy path (PCA)", {
   job <- s[["jobs"]][[job_id]]
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_equal(job[["status"]], "complete")
+  expect_equal(job[["status"]], "completed")
 
   # job.status confirms completion
   status <- dispatch_request(
@@ -151,7 +151,7 @@ test_that("decomp + job.status + job.result happy path (PCA)", {
     make_request("job.status", params = list(job_id = job_id)),
     server
   )
-  expect_equal(status[["result"]][["status"]], "complete")
+  expect_equal(status[["result"]][["status"]], "completed")
 
   # job.result default (summary): the Decomposition's summary
   result <- dispatch_request(
@@ -248,9 +248,9 @@ test_that("decomp accepts a features subset and uses only those columns", {
   job <- s[["jobs"]][[job_id]]
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_equal(job[["status"]], "complete")
+  expect_equal(job[["status"]], "completed")
 
-  # Loadings should have exactly 2 variable rows: `a` and `c`.
+  # Loadings have exactly 2 variable rows: `a` and `c`.
   ld <- dispatch_request(
     conn,
     make_request(

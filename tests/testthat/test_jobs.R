@@ -8,11 +8,10 @@ skip_if_not_installed("rtemis")
 
 # File-level: ensure a small daemon pool is available for these tests.
 # Daemons load `library(rtemis)` from the system library on first use of
-# `rtemis::...`; we assume the installed rtemis matches the version under
-# test (re-`install` after source changes if the daemons need to see
-# them).
+# `rtemis::...`, so the installed version is the one under test: reinstall
+# after source changes that the daemons need.
 if (!isTRUE(getOption("rtemislive.test_daemons_started"))) {
-  mirai::daemons(2L)
+  mirai::daemons(2L, .compute = .RTEMISLIVE_COMPUTE)
   options(rtemislive.test_daemons_started = TRUE)
 }
 
@@ -61,9 +60,9 @@ test_that("submit_job() registers a running job that resolves to its value", {
 
   wait_for_resolved(job)
   expect_true(check_job_resolved(job))
-  expect_equal(job[["status"]], "complete")
+  expect_equal(job[["status"]], "completed")
   expect_equal(job[["result"]], 4L)
-  expect_s3_class(job[["completed_at"]], "POSIXct")
+  expect_s3_class(job[["ended_at"]], "POSIXct")
   expect_null(job[["error"]])
 })
 
@@ -133,7 +132,7 @@ test_that("submit_job() queues when max_concurrent is reached", {
   s <- make_session()
   on.exit(clear_sessions(), add = TRUE)
 
-  # Cap at 1: first job runs, second is queued.
+  # Cap at 1: first job runs, second is pending.
   job1 <- submit_job(
     s,
     "test",
@@ -150,7 +149,7 @@ test_that("submit_job() queues when max_concurrent is reached", {
     expr = quote(1L),
     max_concurrent = 1L
   )
-  expect_equal(job2[["status"]], "queued")
+  expect_equal(job2[["status"]], "pending")
   expect_null(job2[["mirai"]])
   expect_null(job2[["started_at"]])
   expect_equal(job_queue_position(job2), 1L)
@@ -174,8 +173,8 @@ test_that("check_job_resolved() returns FALSE while running, TRUE after", {
       1L
     })
   )
-  # Immediately after submission, mirai should still be unresolved
-  # (within the 0.1s sleep window).
+  # Immediately after submission, within the 0.1 s sleep, the mirai is
+  # unresolved.
   if (mirai::unresolved(job[["mirai"]])) {
     expect_false(check_job_resolved(job))
   }
@@ -186,33 +185,55 @@ test_that("check_job_resolved() returns FALSE while running, TRUE after", {
 })
 
 
-# Cancellation ---------------------------------------------------------------
-test_that("cancel_job() on a finished job returns FALSE", {
+# Abort ----------------------------------------------------------------------
+test_that("abort_job() leaves a job that has ended as it is", {
   s <- make_session()
   on.exit(clear_sessions(), add = TRUE)
   job <- submit_job(s, "test", list(), expr = quote(1L))
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_false(cancel_job(s, job[["id"]]))
+  abort_job(s, job[["id"]])
+  expect_equal(job[["status"]], "completed")
+  expect_null(job[["abort_requested_at"]])
+  expect_null(job[["cause"]])
 })
 
-test_that("cancel_job() on a running job marks cancelling, then cancelled", {
+test_that("abort_job() on a running job records the request, then aborts it", {
   s <- make_session()
   on.exit(clear_sessions(), add = TRUE)
 
   job <- submit_job(s, "test", list(), expr = quote(Sys.sleep(2)))
-  expect_true(cancel_job(s, job[["id"]]))
-  expect_equal(job[["status"]], "cancelling")
+  abort_job(s, job[["id"]])
+  expect_equal(job[["status"]], "running")
+  expect_s3_class(job[["abort_requested_at"]], "POSIXct")
+  expect_false(is.null(job_summary(job)[["abort_requested_at"]]))
 
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_equal(job[["status"]], "cancelled")
+  expect_equal(job[["status"]], "aborted")
+  expect_equal(job[["cause"]], "request")
+  expect_null(job[["error"]])
+  expect_s3_class(job[["ended_at"]], "POSIXct")
 })
 
-test_that("cancel_job() on unknown job_id throws rtemislive_not_found", {
+test_that("a job that ends before its abort takes effect is completed", {
   s <- make_session()
   on.exit(clear_sessions(), add = TRUE)
-  expect_error(cancel_job(s, "job-bogus"), class = "rtemislive_not_found")
+  job <- submit_job(s, "test", list(), expr = quote(1L))
+  wait_for_resolved(job)
+  # The request arrives after the value and before the tick that reads it.
+  job[["abort_requested_at"]] <- Sys.time()
+  job[["abort_cause"]] <- "request"
+  check_job_resolved(job)
+  expect_equal(job[["status"]], "completed")
+  expect_equal(job[["result"]], 1L)
+  expect_null(job[["cause"]])
+})
+
+test_that("abort_job() on unknown job_id throws rtemislive_not_found", {
+  s <- make_session()
+  on.exit(clear_sessions(), add = TRUE)
+  expect_error(abort_job(s, "job-bogus"), class = "rtemislive_not_found")
 })
 
 
@@ -231,8 +252,8 @@ test_that("list_jobs() returns wire summaries for all jobs in a session", {
   out <- list_jobs(s)
   expect_length(out, 2L)
   statuses <- vapply(out, `[[`, character(1L), "status")
-  expect_setequal(statuses, c("complete", "failed"))
-  # Each summary has the keys we promise
+  expect_setequal(statuses, c("completed", "failed"))
+  # Each summary has these keys
   for (entry in out) {
     expect_true(all(
       c("job_id", "type", "status", "submitted_at") %in%
@@ -299,7 +320,7 @@ wait_for_status <- function(job, target, timeout = 5) {
   }
 }
 
-# Minimal server stub for promote_queued_jobs() tests.
+# Minimal server stub for promote_pending_jobs() tests.
 fake_server <- function(max_concurrent = 1L) {
   e <- new.env(parent = emptyenv())
   e[["max_concurrent"]] <- max_concurrent
@@ -308,7 +329,7 @@ fake_server <- function(max_concurrent = 1L) {
 }
 
 
-test_that("cancel_job() on a queued job transitions straight to cancelled", {
+test_that("abort_job() on a pending job aborts it at once", {
   s <- make_session()
   on.exit(clear_sessions(), add = TRUE)
 
@@ -326,12 +347,13 @@ test_that("cancel_job() on a queued job transitions straight to cancelled", {
     expr = quote(1L),
     max_concurrent = 1L
   )
-  expect_equal(j2[["status"]], "queued")
+  expect_equal(j2[["status"]], "pending")
 
-  expect_true(cancel_job(s, j2[["id"]]))
-  expect_equal(j2[["status"]], "cancelled")
-  expect_s3_class(j2[["completed_at"]], "POSIXct")
-  expect_equal(j2[["error"]][["code"]], "cancelled")
+  abort_job(s, j2[["id"]])
+  expect_equal(j2[["status"]], "aborted")
+  expect_equal(j2[["cause"]], "request")
+  expect_s3_class(j2[["ended_at"]], "POSIXct")
+  expect_null(j2[["error"]])
   expect_null(j2[["pending_expr"]])
   expect_null(j2[["pending_env"]])
 
@@ -340,7 +362,7 @@ test_that("cancel_job() on a queued job transitions straight to cancelled", {
 })
 
 
-test_that("promote_queued_jobs() launches queued jobs in FIFO order", {
+test_that("promote_pending_jobs() launches pending jobs in FIFO order", {
   clear_sessions()
   on.exit(clear_sessions(), add = TRUE)
   s <- new_session("q")
@@ -354,32 +376,32 @@ test_that("promote_queued_jobs() launches queued jobs in FIFO order", {
     max_concurrent = 1L
   )
   # Force visibly different submission timestamps so FIFO order is
-  # unambiguous on fast systems.
+  # unambiguous.
   Sys.sleep(0.01)
   j2 <- submit_job(s, "test", list(), expr = quote(2L), max_concurrent = 1L)
   Sys.sleep(0.01)
   j3 <- submit_job(s, "test", list(), expr = quote(3L), max_concurrent = 1L)
 
-  expect_equal(j2[["status"]], "queued")
-  expect_equal(j3[["status"]], "queued")
+  expect_equal(j2[["status"]], "pending")
+  expect_equal(j3[["status"]], "pending")
   expect_equal(job_queue_position(j2), 1L)
   expect_equal(job_queue_position(j3), 2L)
 
   # No free slot yet; nothing promoted.
-  expect_equal(promote_queued_jobs(server), 0L)
+  expect_equal(promote_pending_jobs(server), 0L)
 
-  # Wait for j1 to finish + finalize, then promote should pick j2 first.
+  # Wait for j1 to finish + finalize, then promotion picks j2 first.
   wait_for_resolved(j1)
   check_job_resolved(j1)
-  expect_equal(promote_queued_jobs(server), 1L)
+  expect_equal(promote_pending_jobs(server), 1L)
   expect_equal(j2[["status"]], "running")
-  expect_equal(j3[["status"]], "queued")
+  expect_equal(j3[["status"]], "pending")
   expect_equal(job_queue_position(j3), 1L)
 
   wait_for_resolved(j2)
   check_job_resolved(j2)
   expect_equal(j2[["result"]], 2L)
-  expect_equal(promote_queued_jobs(server), 1L)
+  expect_equal(promote_pending_jobs(server), 1L)
   expect_equal(j3[["status"]], "running")
   wait_for_resolved(j3)
   check_job_resolved(j3)
@@ -387,7 +409,7 @@ test_that("promote_queued_jobs() launches queued jobs in FIFO order", {
 })
 
 
-test_that("queued jobs survive cross-session promotion in FIFO order", {
+test_that("pending jobs survive cross-session promotion in FIFO order", {
   clear_sessions()
   on.exit(clear_sessions(), add = TRUE)
   s1 <- new_session("a")
@@ -423,13 +445,13 @@ test_that("queued jobs survive cross-session promotion in FIFO order", {
 
   wait_for_resolved(j_running)
   check_job_resolved(j_running)
-  expect_equal(promote_queued_jobs(server), 1L)
+  expect_equal(promote_pending_jobs(server), 1L)
   expect_equal(j_other_session[["status"]], "running")
-  expect_equal(j_same_session[["status"]], "queued")
+  expect_equal(j_same_session[["status"]], "pending")
 })
 
 
-test_that("job_summary() includes queue_position only for queued jobs", {
+test_that("job_summary() includes queue_position only for pending jobs", {
   s <- make_session()
   on.exit(clear_sessions(), add = TRUE)
 
@@ -451,7 +473,7 @@ test_that("job_summary() includes queue_position only for queued jobs", {
 
 
 # count_active_jobs ----------------------------------------------------------
-test_that("count_active_jobs() counts running and cancelling across sessions", {
+test_that("count_active_jobs() counts running jobs across sessions", {
   clear_sessions()
   on.exit(clear_sessions(), add = TRUE)
   s1 <- new_session("a")

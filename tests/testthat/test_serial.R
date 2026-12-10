@@ -14,7 +14,7 @@ library(data.table)
 # File-level: ensure a daemon pool is available for the integration test
 # that trains a Supervised and then asks for the `predictions` slice.
 if (!isTRUE(getOption("rtemislive.test_daemons_started"))) {
-  mirai::daemons(2L)
+  mirai::daemons(2L, .compute = .RTEMISLIVE_COMPUTE)
   options(rtemislive.test_daemons_started = TRUE)
 }
 
@@ -196,7 +196,7 @@ test_that("roc_table returns an empty typed table on non-Supervised", {
   expect_s3_class(rt, "data.table")
   expect_equal(
     names(rt),
-    c("split", "class", "fold", "fpr", "tpr", "auc")
+    c("split", "class", "fold", "fpr", "tpr", "auc", "n_vertices")
   )
   expect_equal(nrow(rt), 0L)
 })
@@ -223,7 +223,10 @@ test_that("roc_table emits an aggregate plus one curve per resample", {
 
   rt <- roc_table(fit)
   expect_s3_class(rt, "data.table")
-  expect_equal(names(rt), c("split", "class", "fold", "fpr", "tpr", "auc"))
+  expect_equal(
+    names(rt),
+    c("split", "class", "fold", "fpr", "tpr", "auc", "n_vertices")
+  )
 
   test_rows <- rt[split == "test"]
   expect_gt(nrow(test_rows), 0L)
@@ -239,6 +242,236 @@ test_that("roc_table emits an aggregate plus one curve per resample", {
     by = .(class, fold)
   ]
   expect_true(all(auc_by_group[["n_auc"]] == 1L))
+})
+
+
+# pr_table ------------------------------------------------------------------
+
+pr_wire_columns <- c(
+  "split",
+  "class",
+  "fold",
+  "recall",
+  "precision",
+  "ap",
+  "prevalence",
+  "n_vertices"
+)
+
+test_that("pr_table returns an empty typed table on non-Supervised", {
+  rt <- pr_table(1L)
+  expect_s3_class(rt, "data.table")
+  expect_equal(names(rt), pr_wire_columns)
+  expect_equal(nrow(rt), 0L)
+})
+
+test_that("pr_table emits an aggregate plus one curve per resample", {
+  skip_if_not_installed("rtemis")
+
+  set.seed(1L)
+  n <- 120L
+  dt <- data.frame(a = rnorm(n), b = rnorm(n))
+  lp <- 1.2 * dt[["a"]] - 0.8 * dt[["b"]]
+  dt[["y"]] <- factor(ifelse(plogis(lp) > runif(n), "pos", "neg"))
+
+  fit <- rtemis::train(
+    dt,
+    hyperparameters = rtemis::setup_GLM(),
+    outer_resampling_config = rtemis::setup_KFold(
+      n_resamples = 3L,
+      seed = 1L
+    ),
+    verbosity = 0L
+  )
+
+  rt <- pr_table(fit)
+  expect_equal(names(rt), pr_wire_columns)
+
+  test_rows <- rt[split == "test"]
+  expect_true("aggregate" %in% test_rows[["fold"]])
+  per_fold <- unique(test_rows[fold != "aggregate"][["fold"]])
+  expect_equal(length(per_fold), 3L)
+
+  # AP and prevalence are constant within a split/class/fold group.
+  by_group <- test_rows[,
+    .(n_ap = length(unique(ap)), n_prevalence = length(unique(prevalence))),
+    by = .(class, fold)
+  ]
+  expect_true(all(by_group[["n_ap"]] == 1L))
+  expect_true(all(by_group[["n_prevalence"]] == 1L))
+
+  # The pooled curve is the one rtemis::plot_pr() draws.
+  aggregate_rows <- test_rows[fold == "aggregate"]
+  drawn <- rtemis::pr_table(fit, "test", max_points = 1000L)
+  expect_equal(aggregate_rows[["recall"]], drawn[["recall"]])
+  expect_equal(aggregate_rows[["precision"]], drawn[["precision"]])
+})
+
+
+# observed_predicted -----------------------------------------------------------
+
+op_model <- function(n, ...) {
+  set.seed(2026L)
+  dat <- data.frame(x = rnorm(n))
+  dat[["y"]] <- dat[["x"]] + rnorm(n)
+  rtemis::train(
+    dat,
+    hyperparameters = rtemis::setup_GLM(),
+    verbosity = 0L,
+    ...
+  )
+}
+
+# A `job.result` reply for a finished job, as the client decodes it.
+result_slice <- function(result, slice, ...) {
+  clear_sessions()
+  on.exit(clear_sessions(), add = TRUE)
+  conn <- new_connection()
+  conn[["authed"]] <- TRUE
+  sess <- new_session("x")
+  job <- new.env(parent = emptyenv())
+  job[["id"]] <- "job-1"
+  job[["status"]] <- "completed"
+  job[["result"]] <- result
+  sess[["jobs"]][["job-1"]] <- job
+  conn[["session_id"]] <- sess[["id"]]
+  decode_frame(encode_response(dispatch_request(
+    conn,
+    list(
+      header = list(
+        id = "r",
+        method = "job.result",
+        params = list(job_id = "job-1", slice = slice, ...)
+      )
+    ),
+    new_server_state(token = "t")
+  )))
+}
+
+test_that("observed_predicted states what it sends and what it leaves out", {
+  mod <- op_model(2000L, outer_resampling_config = rtemis::setup_KFold(3L))
+  reply <- result_slice(mod, "observed_predicted", max_points = 100, seed = 7)
+  result <- reply[["header"]][["result"]]
+  expect_identical(result[["max_points"]], 100L)
+  expect_identical(result[["seed"]], 7L)
+  expect_identical(result[["method"]], "random")
+
+  values <- rtemis::observed_predicted_table(mod, max_points = 100L, seed = 7L)
+  expect_length(result[["samples"]], 2L)
+  training <- result[["samples"]][[1L]]
+  expect_identical(training[["split"]], "training")
+  expect_identical(training[["n"]], 4000L)
+  expect_lte(training[["n_points"]], 104L)
+  expect_equal(training[["rsq"]], values[["summary"]][["rsq"]][[1L]])
+  expect_length(result[["fits"]], 2L)
+  expect_length(result[["fits"]][[1L]][["fitted"]], 200L)
+
+  points <- as.data.frame(arrow::read_ipc_stream(reply[["payload"]]))
+  expect_identical(names(points), c("split", "observed", "predicted"))
+  expect_identical(NROW(points), result[["rows"]])
+  expect_equal(points[["observed"]], values[["points"]][["observed"]])
+})
+
+test_that("the size of observed_predicted is independent of the cases", {
+  size <- function(n) {
+    reply <- result_slice(op_model(n), "observed_predicted", max_points = 50)
+    length(reply[["payload"]])
+  }
+  expect_equal(size(500L), size(5000L), tolerance = 0.05)
+})
+
+test_that("a single sample is sent as an array of one", {
+  result <- result_slice(op_model(50L), "observed_predicted")[["header"]]
+  expect_null(names(result[["result"]][["samples"]]))
+  expect_identical(
+    result[["result"]][["samples"]][[1L]][["n_points"]],
+    50L
+  )
+})
+
+test_that("observed_predicted is empty for a classification model", {
+  fit <- rtemis::train(
+    data.frame(x = c(1:20, 5:24), y = factor(rep(c("a", "b"), each = 20L))),
+    hyperparameters = rtemis::setup_GLM(),
+    verbosity = 0L
+  )
+  reply <- result_slice(fit, "observed_predicted")
+  expect_true(reply[["header"]][["ok"]])
+  expect_identical(reply[["header"]][["result"]][["rows"]], 0L)
+  expect_null(reply[["payload"]])
+})
+
+test_that("observed_predicted checks its parameters", {
+  mod <- op_model(50L)
+  for (bad in list(
+    list(max_points = 1),
+    list(max_points = 2.5),
+    list(seed = "a")
+  )) {
+    reply <- do.call(result_slice, c(list(mod, "observed_predicted"), bad))
+    expect_identical(
+      reply[["header"]][["error"]][["code"]],
+      "invalid_params"
+    )
+  }
+})
+
+
+# Replies that do not fit ------------------------------------------------------
+
+test_that("predictions that do not fit are refused before encoding", {
+  mod <- op_model(100L)
+  size <- arrow_size(predictions_table(mod))
+  encoded <- length(encode_arrow_ipc(predictions_table(mod)))
+  expect_lt(abs(encoded - size), 1500)
+  expect_error(
+    predictions_table(mod, limit = size - 1),
+    "100 predictions",
+    class = "rtemislive_payload_too_large"
+  )
+})
+
+test_that("the curve slices state the cap and the vertices before it", {
+  set.seed(1L)
+  x <- rnorm(3000L)
+  fit <- rtemis::train(
+    data.frame(x = x, y = factor(ifelse(x + rnorm(3000L) > 0, "a", "b"))),
+    hyperparameters = rtemis::setup_GLM(),
+    verbosity = 0L
+  )
+  for (slice in c("roc", "pr")) {
+    reply <- result_slice(fit, slice)
+    expect_identical(reply[["header"]][["result"]][["max_points"]], 1000L)
+    curve <- as.data.frame(arrow::read_ipc_stream(reply[["payload"]]))
+    expect_identical(NROW(curve), 1000L)
+    expect_gt(unique(curve[["n_vertices"]]), 1000L)
+  }
+})
+
+
+# summary_json ---------------------------------------------------------------
+
+test_that("the size of the summary is independent of the number of cases", {
+  summary_of <- function(n) {
+    set.seed(2026L)
+    dat <- data.frame(x = rnorm(n))
+    dat[["y"]] <- dat[["x"]] + rnorm(n)
+    summary_json(rtemis::train(
+      dat,
+      hyperparameters = rtemis::setup_GLM(),
+      outer_resampling_config = rtemis::setup_KFold(3L),
+      verbosity = 0L
+    ))
+  }
+  small <- summary_of(200L)
+  large <- summary_of(2000L)
+  expect_null(large[["outer_resampler"]][["resamples"]])
+  expect_identical(large[["outer_resampler"]][["type"]], "KFold")
+  expect_equal(
+    nchar(.wire_json(small)),
+    nchar(.wire_json(large)),
+    tolerance = 0.05
+  )
 })
 
 
@@ -304,7 +537,7 @@ test_that("job.result `predictions` returns Arrow IPC payload for a trained Regr
   job <- s[["jobs"]][[job_id]]
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_equal(job[["status"]], "complete")
+  expect_equal(job[["status"]], "completed")
 
   resp <- dispatch_request(
     conn,
@@ -333,23 +566,14 @@ test_that("job.result `predictions` returns Arrow IPC payload for a trained Regr
 })
 
 
-# job.result `metrics` end-to-end ------------------------------------------
+# job.result `pr` end-to-end -----------------------------------------------
 
-test_that("job.result `metrics` returns per-split JSON for a trained Regression", {
+# Runs one `train` job and returns the response to `job.result` for `slice`.
+train_job_slice <- function(dt, slice) {
   clear_sessions()
   on.exit(clear_sessions(), add = TRUE)
   server <- make_server()
   conn <- authed_conn(server, attach_session = "s")
-
-  set.seed(2029L)
-  dt <- data.table(
-    a = rnorm(60),
-    b = rnorm(60),
-    c = rnorm(60),
-    y = NA_real_
-  )
-  dt[, y := a + 0.5 * b + rnorm(60)]
-
   upload <- dispatch_request(
     conn,
     make_request(
@@ -359,56 +583,76 @@ test_that("job.result `metrics` returns per-split JSON for a trained Regression"
     ),
     server
   )
-  handle <- upload[["result"]][["data_handle"]]
-
   submitted <- dispatch_request(
     conn,
     make_request(
       "train",
-      params = list(data_handle = handle, algorithm = "GLM")
+      params = list(
+        data_handle = upload[["result"]][["data_handle"]],
+        algorithm = "GLM"
+      )
     ),
     server
   )
   job_id <- submitted[["result"]][["job_id"]]
-
-  s <- get_session_by_name("s")
-  job <- s[["jobs"]][[job_id]]
+  job <- get_session_by_name("s")[["jobs"]][[job_id]]
   wait_for_resolved(job)
   check_job_resolved(job)
-
-  resp <- dispatch_request(
+  expect_equal(job[["status"]], "completed")
+  dispatch_request(
     conn,
-    make_request(
-      "job.result",
-      params = list(job_id = job_id, slice = "metrics")
-    ),
+    make_request("job.result", params = list(job_id = job_id, slice = slice)),
     server
   )
+}
+
+test_that("job.result `pr` sends the curves of a classification fit", {
+  skip_if_not_installed("rtemis")
+  skip_if_not_installed("nanoarrow")
+  set.seed(2027L)
+  dt <- data.table(a = rnorm(80), b = rnorm(80))
+  dt[, y := factor(ifelse(a + rnorm(80) > 0, "pos", "neg"))]
+
+  resp <- train_job_slice(dt, "pr")
+
+  expect_named(resp, c("header", "payload"))
+  expect_true(resp[["header"]][["ok"]])
+  result <- resp[["header"]][["result"]]
+  expect_equal(result[["format"]], "arrow-ipc")
+  expect_equal(
+    unlist(result[["columns"]]),
+    c(
+      "split",
+      "class",
+      "fold",
+      "recall",
+      "precision",
+      "ap",
+      "prevalence",
+      "n_vertices"
+    )
+  )
+  back <- decode_arrow_ipc(resp[["payload"]])
+  expect_equal(nrow(back), result[["rows"]])
+  expect_identical(unique(as.character(back[["fold"]])), "aggregate")
+  expect_identical(unique(as.character(back[["class"]])), "pos")
+  expect_equal(min(back[["recall"]]), 0)
+  expect_equal(max(back[["recall"]]), 1)
+  expect_equal(unique(back[["prevalence"]]), mean(dt[["y"]] == "pos"))
+})
+
+test_that("job.result `pr` sends an empty pointer for a regression fit", {
+  skip_if_not_installed("rtemis")
+  set.seed(2027L)
+  dt <- data.table(a = rnorm(60), b = rnorm(60))
+  dt[, y := a + rnorm(60)]
+
+  resp <- train_job_slice(dt, "pr")
+
   expect_true(resp[["ok"]])
-  expect_true("training" %in% names(resp[["result"]]))
+  expect_equal(resp[["result"]][["rows"]], 0L)
+  expect_null(resp[["payload"]])
 })
-
-test_that("job.result `metrics` on a non-Supervised -> invalid_params", {
-  clear_sessions()
-  on.exit(clear_sessions(), add = TRUE)
-  server <- make_server()
-  conn <- authed_conn(server, attach_session = "s")
-  s <- connection_session(conn)
-  job <- submit_job(s, "test", list(), expr = quote(1L))
-  wait_for_resolved(job)
-  check_job_resolved(job)
-  resp <- dispatch_request(
-    conn,
-    make_request(
-      "job.result",
-      params = list(job_id = job[["id"]], slice = "metrics")
-    ),
-    server
-  )
-  expect_false(resp[["ok"]])
-  expect_equal(resp[["error"]][["code"]], "invalid_params")
-})
-
 
 # job.result `varimp` end-to-end -------------------------------------------
 
@@ -461,9 +705,8 @@ test_that("job.result `varimp` returns JSON (no payload) for a trained Supervise
     ),
     server
   )
-  # Wrapped {header, payload} shape - varimp slice now ships Arrow IPC
-  # so the wire layer in `process_connection()` can attach the binary
-  # bytes alongside the JSON pointer.
+  # Wrapped {header, payload} shape: the varimp slice sends Arrow IPC bytes
+  # beside its JSON pointer.
   expect_named(resp, c("header", "payload"))
   expect_true(resp[["header"]][["ok"]])
   result <- resp[["header"]][["result"]]
@@ -581,7 +824,7 @@ test_that("job.result `session` returns the execution timeline for a trained Reg
   job <- s[["jobs"]][[job_id]]
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_equal(job[["status"]], "complete")
+  expect_equal(job[["status"]], "completed")
 
   resp <- dispatch_request(
     conn,
@@ -598,7 +841,7 @@ test_that("job.result `session` returns the execution timeline for a trained Reg
   expect_equal(result[["format"]], "arrow-ipc")
   expect_equal(
     result[["columns"]],
-    c("label", "start", "end", "kind", "status", "failed", "tip")
+    c("label", "start", "end", "kind", "status", "incomplete", "tip")
   )
   expect_gt(result[["rows"]], 0L)
 
@@ -704,7 +947,7 @@ test_that("job.result `record` returns the run record for a trained Regression",
     c("origin", "folds", "metrics", "provenance") %in% names(rec)
   ))
   expect_length(rec[["folds"]], 1L)
-  expect_equal(rec[["provenance"]][["outcome"]], "completed")
+  expect_equal(rec[["provenance"]][["status"]], "completed")
   # The data arrived over a frame, so it has no path -- and the fingerprint,
   # not the path, is what identifies it.
   expect_null(rec[["dat_training_path"]])
