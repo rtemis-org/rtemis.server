@@ -410,7 +410,7 @@ test_that("a daemon that dies is replaced and its job fails readably", {
             length(jobs) == 2L &&
               all(
                 vapply(jobs, `[[`, character(1L), "status") %in%
-                  c("failed", "complete")
+                  c("failed", "completed")
               )
           )
         }
@@ -426,7 +426,7 @@ test_that("a daemon that dies is replaced and its job fails readably", {
   )))
   expect_identical(out[["crash"]][["status"]], "failed")
   expect_match(out[["crash"]][["error"]][["message"]], "worker process ended")
-  expect_identical(out[["after"]][["status"]], "complete")
+  expect_identical(out[["after"]][["status"]], "completed")
   expect_identical(out[["after"]][["result"]], 42)
 })
 
@@ -457,10 +457,10 @@ test_that("a job reports progress and its result over the WebSocket", {
   ws_request(ws, "train", list(data_handle = handle, algorithm = "GLM"))
   events <- character(0L)
   deadline <- Sys.time() + 60
-  while (Sys.time() < deadline && !"job.complete" %in% events) {
+  while (Sys.time() < deadline && !"job.completed" %in% events) {
     reply <- ws_recv(ws)
     events <- c(events, if (is.list(reply)) reply[["event"]])
   }
   expect_true("job.progress" %in% events)
-  expect_true("job.complete" %in% events)
+  expect_true("job.completed" %in% events)
 })

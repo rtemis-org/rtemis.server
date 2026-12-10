@@ -148,8 +148,10 @@ drain_progress_socket <- function(sock) {
 #' @noRd
 root_fraction <- function(job, m) {
   node_id <- m[["node_id"]]
+  # A progress loop's event carries its count of completed steps, `current`; an
+  # execution-graph node's event carries none.
   if (
-    !identical(m[["level"]], "progress") ||
+    !is.numeric(m[["current"]]) ||
       is.null(node_id) ||
       !is.character(node_id) ||
       length(node_id) != 1L ||

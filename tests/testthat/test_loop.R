@@ -318,7 +318,7 @@ test_that("emit_event_to_session() buffers when the last connection fails", {
   attach_connection(sess, bad[["id"]])
   bad[["session_id"]] <- sess[["id"]]
 
-  ev <- make_event("job.complete", data = list(job_id = "job-1"))
+  ev <- make_event("job.completed", data = list(job_id = "job-1"))
   expect_equal(emit_event_to_session(s, sess, ev), 0L)
   expect_identical(sess[["event_buffer"]], list(ev))
 })
@@ -359,12 +359,12 @@ test_that("poll_active_jobs() emits resolution events for newly-resolved jobs", 
   job <- new.env(parent = emptyenv())
   job[["id"]] <- "job-test"
   job[["session_id"]] <- sess[["id"]]
-  job[["status"]] <- "complete"
+  job[["status"]] <- "completed"
   job[["result"]] <- list(value = 42L)
   job[["progress"]] <- list()
   job[["submitted_at"]] <- Sys.time()
   job[["started_at"]] <- Sys.time()
-  job[["completed_at"]] <- Sys.time()
+  job[["ended_at"]] <- Sys.time()
   job[["error"]] <- NULL
   # check_job_resolved short-circuits on terminal status without touching mirai
   sess[["jobs"]][["job-test"]] <- job
@@ -373,7 +373,7 @@ test_that("poll_active_jobs() emits resolution events for newly-resolved jobs", 
   expect_equal(emitted, 1L)
   expect_length(conn[["sent"]], 1L)
   ev <- captured_decoded(conn)[[1L]]
-  expect_equal(ev[["event"]], "job.complete")
+  expect_equal(ev[["event"]], "job.completed")
   expect_equal(ev[["data"]][["job_id"]], "job-test")
   expect_true(isTRUE(job[["emitted_resolution"]]))
 
@@ -398,13 +398,41 @@ test_that("poll_active_jobs() emits job.failed with the error envelope", {
   job[["progress"]] <- list()
   job[["submitted_at"]] <- Sys.time()
   job[["started_at"]] <- Sys.time()
-  job[["completed_at"]] <- Sys.time()
+  job[["ended_at"]] <- Sys.time()
   sess[["jobs"]][["job-bad"]] <- job
 
   poll_active_jobs(s)
   ev <- captured_decoded(conn)[[1L]]
   expect_equal(ev[["event"]], "job.failed")
   expect_equal(ev[["data"]][["error"]][["code"]], "internal_error")
+})
+
+test_that("poll_active_jobs() emits job.aborted with the cause", {
+  clear_sessions()
+  on.exit(clear_sessions(), add = TRUE)
+  s <- make_server()
+  conn <- captor_conn()
+  register_connection(s, conn)
+  sess <- new_session("x")
+  attach_connection(sess, conn[["id"]])
+
+  job <- new.env(parent = emptyenv())
+  job[["id"]] <- "job-stopped"
+  job[["session_id"]] <- sess[["id"]]
+  job[["type"]] <- "train"
+  job[["status"]] <- "aborted"
+  job[["cause"]] <- "request"
+  job[["progress"]] <- list()
+  job[["submitted_at"]] <- Sys.time()
+  job[["started_at"]] <- Sys.time()
+  job[["ended_at"]] <- Sys.time()
+  sess[["jobs"]][["job-stopped"]] <- job
+
+  poll_active_jobs(s)
+  ev <- captured_decoded(conn)[[1L]]
+  expect_equal(ev[["event"]], "job.aborted")
+  expect_equal(ev[["data"]][["summary"]][["cause"]], "request")
+  expect_null(ev[["data"]][["summary"]][["error"]])
 })
 
 
@@ -487,7 +515,7 @@ test_that("gc_sessions() keeps an idle session with an unfinished job", {
   job[["status"]] <- "running"
   sess[["jobs"]][["job-1"]] <- job
   expect_length(gc_sessions(ttl = 60), 0L)
-  job[["status"]] <- "complete"
+  job[["status"]] <- "completed"
   expect_equal(gc_sessions(ttl = 60), sess[["id"]])
 })
 

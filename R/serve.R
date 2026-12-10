@@ -68,7 +68,8 @@
 #' @param tick_ms Numeric \[1, Inf): Milliseconds between passes of background
 #'   work.
 #' @param max_concurrent Integer \[1, Inf): Maximum number of jobs that run at the
-#'   same time, across all sessions. Further jobs are queued.
+#'   same time, across all sessions. Further jobs are pending, in the order of
+#'   submission.
 #' @param max_sessions Integer \[1, Inf): Maximum number of sessions.
 #' @param verbosity Integer \[0, Inf): Verbosity level. `0L` prints nothing.
 #'

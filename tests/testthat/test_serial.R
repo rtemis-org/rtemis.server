@@ -331,7 +331,7 @@ result_slice <- function(result, slice, ...) {
   sess <- new_session("x")
   job <- new.env(parent = emptyenv())
   job[["id"]] <- "job-1"
-  job[["status"]] <- "complete"
+  job[["status"]] <- "completed"
   job[["result"]] <- result
   sess[["jobs"]][["job-1"]] <- job
   conn[["session_id"]] <- sess[["id"]]
@@ -537,7 +537,7 @@ test_that("job.result `predictions` returns Arrow IPC payload for a trained Regr
   job <- s[["jobs"]][[job_id]]
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_equal(job[["status"]], "complete")
+  expect_equal(job[["status"]], "completed")
 
   resp <- dispatch_request(
     conn,
@@ -598,7 +598,7 @@ train_job_slice <- function(dt, slice) {
   job <- get_session_by_name("s")[["jobs"]][[job_id]]
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_equal(job[["status"]], "complete")
+  expect_equal(job[["status"]], "completed")
   dispatch_request(
     conn,
     make_request("job.result", params = list(job_id = job_id, slice = slice)),
@@ -824,7 +824,7 @@ test_that("job.result `session` returns the execution timeline for a trained Reg
   job <- s[["jobs"]][[job_id]]
   wait_for_resolved(job)
   check_job_resolved(job)
-  expect_equal(job[["status"]], "complete")
+  expect_equal(job[["status"]], "completed")
 
   resp <- dispatch_request(
     conn,
@@ -841,7 +841,7 @@ test_that("job.result `session` returns the execution timeline for a trained Reg
   expect_equal(result[["format"]], "arrow-ipc")
   expect_equal(
     result[["columns"]],
-    c("label", "start", "end", "kind", "status", "failed", "tip")
+    c("label", "start", "end", "kind", "status", "incomplete", "tip")
   )
   expect_gt(result[["rows"]], 0L)
 
@@ -947,7 +947,7 @@ test_that("job.result `record` returns the run record for a trained Regression",
     c("origin", "folds", "metrics", "provenance") %in% names(rec)
   ))
   expect_length(rec[["folds"]], 1L)
-  expect_equal(rec[["provenance"]][["outcome"]], "completed")
+  expect_equal(rec[["provenance"]][["status"]], "completed")
   # The data arrived over a frame, so it has no path -- and the fingerprint,
   # not the path, is what identifies it.
   expect_null(rec[["dat_training_path"]])

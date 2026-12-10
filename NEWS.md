@@ -1,5 +1,8 @@
 # rtemis.server 0.2.6
 
+- A job's status is `pending`, `running`, `completed`, `failed`, or `aborted`. A pending job waits for capacity and reports its `queue_position`; a running job whose abort was requested stays `running` and reports `abort_requested_at`; an aborted job reports its `cause`, `request` or `interrupt`, and no `error`; a job that ends before its abort takes effect is `completed`. `ended_at` replaces `completed_at`.
+- `job.abort` replaces `job.cancel` and replies with the job's summary. The events `job.completed` and `job.aborted`, each with the job's summary, replace `job.complete` and `job.cancelled`.
+- `job.progress` events carry the `phase` and `status` of the rtemis.core sink; the `fraction` of a job follows the events that carry a count, `current`.
 - The server keeps answering while the folder dialog is open. The dialog closes when its connection closes, when the server stops, and after 290 seconds. A second request while one is open is answered with `busy`, and a missing or failing dialog program with `unavailable` and its reason.
 - An unfinished upload is dropped when the connection that began it leaves the session, and 600 seconds after its last chunk. A session holds at most 4.
 - The `metrics` slice of `job.result` is removed; the `summary` slice carries the metrics.

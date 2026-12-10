@@ -1,6 +1,7 @@
 # Dev
 __dev/
 AGENTS.md
+.style-scan-ignore
 
 # macOS
 .DS_Store

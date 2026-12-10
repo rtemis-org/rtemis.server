@@ -454,7 +454,7 @@ test_that("session.rename without name -> invalid_params", {
   expect_equal(resp[["error"]][["code"]], "invalid_params")
 })
 
-test_that("session.delete detaches peers and cancels unfinished jobs", {
+test_that("session.delete detaches peers and aborts unfinished jobs", {
   clear_sessions()
   on.exit(clear_sessions(), add = TRUE)
   server <- new_server_state(token = "t")
@@ -471,7 +471,7 @@ test_that("session.delete detaches peers and cancels unfinished jobs", {
   }
   job <- new.env(parent = emptyenv())
   job[["id"]] <- "job-1"
-  job[["status"]] <- "queued"
+  job[["status"]] <- "pending"
   sess[["jobs"]][["job-1"]] <- job
 
   resp <- dispatch_request(
@@ -482,7 +482,8 @@ test_that("session.delete detaches peers and cancels unfinished jobs", {
   expect_true(resp[["ok"]])
   expect_null(conns[[1L]][["session_id"]])
   expect_null(conns[[2L]][["session_id"]])
-  expect_identical(job[["status"]], "cancelled")
+  expect_identical(job[["status"]], "aborted")
+  expect_identical(job[["cause"]], "request")
   resp <- dispatch_request(
     conns[[2L]],
     list(header = list(id = "r", method = "job.list")),

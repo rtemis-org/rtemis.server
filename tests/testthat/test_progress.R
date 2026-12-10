@@ -167,13 +167,14 @@ test_that("route_progress() forwards every envelope field it does not rename", {
       caller = NA,
       message = "\033[1mTuning\033[0m 4/12",
       ts = "ts1",
-      level = "progress",
+      level = "info",
+      phase = "update",
       session_id = "s-abc",
       node_id = "pb2",
       parent_id = "pb1",
       kind = "tune",
       label = "Tuning",
-      status = "update",
+      status = "running",
       current = 4L,
       total = 12L,
       made_up = "future field"
@@ -190,7 +191,8 @@ test_that("route_progress() forwards every envelope field it does not rename", {
   expect_equal(data[["kind"]], "tune")
   expect_equal(data[["label"]], "Tuning")
   expect_equal(data[["session_id"]], "s-abc")
-  expect_equal(data[["status"]], "update")
+  expect_equal(data[["phase"]], "update")
+  expect_equal(data[["status"]], "running")
   expect_equal(data[["current"]], 4L)
   expect_equal(data[["total"]], 12L)
   expect_equal(data[["made_up"]], "future field")
@@ -202,7 +204,7 @@ test_that("route_progress() forwards every envelope field it does not rename", {
   # The recorded snapshot keeps only what `job_summary()` reports: per-node
   # fields would go stale the moment an event without them arrived.
   expect_equal(j[["progress"]][["message"]], "Tuning 4/12")
-  expect_equal(j[["progress"]][["level"]], "progress")
+  expect_equal(j[["progress"]][["level"]], "info")
   expect_false(any(
     c("node_id", "current", "total", "label", "made_up") %in%
       names(j[["progress"]])
@@ -219,10 +221,11 @@ test_that("route_progress() tracks the outermost loop's fraction", {
       job_id = j[["id"]],
       caller = NA,
       message = "m",
-      level = "progress",
+      level = "info",
+      phase = "update",
       node_id = node_id,
       parent_id = parent_id,
-      status = "update",
+      status = "running",
       current = current,
       total = total
     )))
@@ -234,6 +237,18 @@ test_that("route_progress() tracks the outermost loop's fraction", {
   # An inner loop reports its own counters but must not move the job's figure.
   expect_equal(tick("pb2", "pb1", 3L, 6L), 0.25)
   expect_equal(tick("pb1", "n1", 2L, 4L), 0.5)
+  # An execution-graph node's event carries no count and leaves it alone.
+  route_progress(list(list(
+    job_id = j[["id"]],
+    caller = "train",
+    message = "train_alg",
+    level = "info",
+    phase = "start",
+    node_id = "n2",
+    parent_id = "n1",
+    status = "running"
+  )))
+  expect_equal(j[["progress"]][["fraction"]], 0.5)
   # Plain msg() envelopes carry no counters and leave it alone.
   route_progress(list(list(
     job_id = j[["id"]],

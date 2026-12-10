@@ -1089,7 +1089,7 @@ handle_train <- function(conn, frame, server) {
   )
 
   resp <- list(job_id = job[["id"]], status = job[["status"]])
-  if (identical(job[["status"]], "queued")) {
+  if (identical(job[["status"]], "pending")) {
     resp[["queue_position"]] <- job_queue_position(job)
   }
   # Always present, empty when the config is clean: a caller reading
@@ -1190,7 +1190,7 @@ handle_unsupervised <- function(conn, frame, server, kind) {
   )
 
   resp <- list(job_id = job[["id"]], status = job[["status"]])
-  if (identical(job[["status"]], "queued")) {
+  if (identical(job[["status"]], "pending")) {
     resp[["queue_position"]] <- job_queue_position(job)
   }
   make_response(req_id, resp)
@@ -1340,12 +1340,16 @@ handle_job_status <- function(conn, frame, server) {
 }
 
 
-#' `job.cancel` handler
+#' `job.abort` handler
+#'
+#' Replies with the job's summary after the request: `aborted` for a job that
+#' was pending, `running` with `abort_requested_at` for a running one, and the
+#' end status of a job that had ended.
 #'
 #' @author EDG
 #' @keywords internal
 #' @noRd
-handle_job_cancel <- function(conn, frame, server) {
+handle_job_abort <- function(conn, frame, server) {
   req_id <- frame[["header"]][["id"]] %||% NA_character_
   params <- frame[["header"]][["params"]] %||% list()
   job_id <- params[["job_id"]]
@@ -1356,8 +1360,7 @@ handle_job_cancel <- function(conn, frame, server) {
     )
   }
   s <- connection_session(conn)
-  cancelled <- cancel_job(s, job_id)
-  make_response(req_id, list(cancelled = cancelled))
+  make_response(req_id, job_summary(abort_job(s, job_id, cause = "request")))
 }
 
 
@@ -1440,7 +1443,7 @@ handle_job_result <- function(conn, frame, server) {
     )
   }
 
-  if (!identical(job[["status"]], "complete")) {
+  if (!identical(job[["status"]], "completed")) {
     rtemis.core::abort(
       paste0(
         "Job status is `",
@@ -1922,7 +1925,7 @@ handle_job_save <- function(conn, frame, server) {
       class = "rtemislive_not_found"
     )
   }
-  if (!identical(job[["status"]], "complete")) {
+  if (!identical(job[["status"]], "completed")) {
     rtemis.core::abort(
       paste0(
         "Job status is `",
@@ -2099,8 +2102,8 @@ handle_job_save <- function(conn, frame, server) {
     handler = handle_job_status,
     requires = c("authed", "attached")
   ),
-  "job.cancel" = list(
-    handler = handle_job_cancel,
+  "job.abort" = list(
+    handler = handle_job_abort,
     requires = c("authed", "attached")
   ),
   "job.result" = list(

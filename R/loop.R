@@ -11,9 +11,9 @@
 # 2. Replaces daemons that died.
 # 3. Drains the progress socket: each message becomes a `job.progress` event of
 #    the owning session.
-# 4. Polls active jobs and emits `job.complete` / `job.failed` /
-#    `job.cancelled`.
-# 5. Starts queued jobs.
+# 4. Polls active jobs and emits `job.completed` / `job.failed` /
+#    `job.aborted`.
+# 5. Starts pending jobs.
 # 6. Replies to the request of a folder dialog that ended.
 # 7. Emits heartbeats and removes idle sessions, stale data handles, and
 #    abandoned uploads.
@@ -410,8 +410,8 @@ drain_and_route_progress <- function(server) {
 job_resolution_event <- function(job) {
   switch(
     job[["status"]],
-    "complete" = make_event(
-      "job.complete",
+    "completed" = make_event(
+      "job.completed",
       data = list(
         job_id = job[["id"]],
         summary = job_summary(job)
@@ -424,10 +424,11 @@ job_resolution_event <- function(job) {
         error = job[["error"]]
       )
     ),
-    "cancelled" = make_event(
-      "job.cancelled",
+    "aborted" = make_event(
+      "job.aborted",
       data = list(
-        job_id = job[["id"]]
+        job_id = job[["id"]],
+        summary = job_summary(job)
       )
     ),
     NULL
@@ -492,7 +493,7 @@ poll_active_jobs <- function(server) {
           job[["poll_error_count"]] <- (job[["poll_error_count"]] %||% 0L) + 1L
           if (job[["poll_error_count"]] >= 3L) {
             job[["status"]] <- "failed"
-            job[["completed_at"]] <- Sys.time()
+            job[["ended_at"]] <- Sys.time()
             job[["error"]] <- list(
               code = "internal_error",
               message = paste0(
@@ -630,7 +631,7 @@ maybe_tick_periodic <- function(server) {
 #'
 #' mirai leaves a pool one daemon smaller after a crash. At most three
 #' replacements start in any 60 seconds, so a job that kills every daemon it
-#' meets does not start processes without bound; queued jobs wait meanwhile. A
+#' meets does not start processes without bound; pending jobs wait meanwhile. A
 #' launched daemon has 30 seconds to connect before it counts as missing.
 #'
 #' @param server Server env.
@@ -701,7 +702,7 @@ host_tick <- function(server) {
   daemons_launched <- replace_daemons(server)
   progress_routed <- drain_and_route_progress(server)
   jobs_resolved <- poll_active_jobs(server)
-  jobs_promoted <- promote_queued_jobs(server)
+  jobs_promoted <- promote_pending_jobs(server)
   dialog_ended <- poll_dialog(server)
   periodic <- maybe_tick_periodic(server)
   list(

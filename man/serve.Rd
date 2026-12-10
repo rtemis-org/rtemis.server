@@ -55,7 +55,8 @@ uploaded dataset is removed.}
 work.}
 
 \item{max_concurrent}{Integer [1, Inf): Maximum number of jobs that run at the
-same time, across all sessions. Further jobs are queued.}
+same time, across all sessions. Further jobs are pending, in the order of
+submission.}
 
 \item{max_sessions}{Integer [1, Inf): Maximum number of sessions.}
 

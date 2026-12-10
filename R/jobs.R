@@ -3,7 +3,7 @@
 # 2026- EDG rtemis.org
 
 # Job store and mirai integration for rtemislive.
-# spec: rtemislive.md 6.4 (train), 6.6 (cancel), 9 (progress), and 10 (state machine)
+# spec: rtemislive.md 6.4 (train), 6.6 (abort), 9 (progress), and 10 (state machine)
 #
 # A job lives inside a session's `jobs` sub-env, keyed by job_id. Each job
 # is itself an env with:
@@ -12,14 +12,19 @@
 #   session_id    character - owning session
 #   type          character - "train" (later: "cluster", "decomp", ...)
 #   params        list - original wire params (for inspection / job.list)
-#   status        character - "queued" | "running" | "cancelling" |
-#                              "complete" | "failed" | "cancelled"
+#   status        character - "pending" | "running" | "completed" |
+#                              "failed" | "aborted"
 #   submitted_at  POSIXct
 #   started_at    POSIXct or NULL
-#   completed_at  POSIXct or NULL
+#   ended_at      POSIXct or NULL
+#   abort_requested_at  POSIXct or NULL - when an abort of the running job
+#                 was requested
+#   abort_cause   character or NULL - the cause the request gives
+#   cause         character or NULL - what ended an aborted job: "request",
+#                 "interrupt", "time_limit", or "shutdown"
 #   mirai         mirai object - the async task handle
 #   result        any or NULL - set on success
-#   error         list or NULL - `{code, message}` on failure
+#   error         list or NULL - `{code, message}` of a failed job
 #   progress      list - last known progress state (set by progress channel)
 #
 # Job state transitions and the host event loop
@@ -27,8 +32,8 @@
 # The host loop calls `check_job_resolved(job)` each tick. When mirai
 # reports the task is resolved, `finalize_job()` is called
 # to read the mirai's value, set timing fields, and transition status to
-# `complete` / `failed` / `cancelled`. The dispatcher then emits a
-# `job.complete` / `job.failed` / `job.cancelled` event to attached
+# `completed` / `failed` / `aborted`. The dispatcher then emits a
+# `job.completed` / `job.failed` / `job.aborted` event to attached
 # connections (or buffers it on the session).
 
 # %% Identifiers -------------------------------------------------------------
@@ -66,9 +71,9 @@ new_job_id <- function() {
 #'
 #' If `count_active_jobs() < max_concurrent`, the job is launched
 #' immediately and registered with `status = "running"`. Otherwise the
-#' job is queued (`status = "queued"`) with its wrapped expression and
-#' env retained on the job env, to be launched later by
-#' `promote_queued_jobs()` when slots free up.
+#' job waits for capacity (`status = "pending"`) with its wrapped expression
+#' and env retained on the job env, to be launched later by
+#' `promote_pending_jobs()` when slots free up.
 #'
 #' Jobs run on the daemons of the compute profile `.RTEMISLIVE_COMPUTE`, which
 #' `serve()` starts.
@@ -122,7 +127,10 @@ submit_job <- function(
   job[["type"]] <- type
   job[["params"]] <- params
   job[["submitted_at"]] <- now
-  job[["completed_at"]] <- NULL
+  job[["ended_at"]] <- NULL
+  job[["abort_requested_at"]] <- NULL
+  job[["abort_cause"]] <- NULL
+  job[["cause"]] <- NULL
   job[["mirai"]] <- NULL
   job[["result"]] <- NULL
   job[["error"]] <- NULL
@@ -135,7 +143,7 @@ submit_job <- function(
     job[["status"]] <- "running"
     job[["started_at"]] <- now
   } else {
-    job[["status"]] <- "queued"
+    job[["status"]] <- "pending"
     job[["started_at"]] <- NULL
     job[["pending_expr"]] <- wrapped
     job[["pending_env"]] <- env
@@ -257,14 +265,17 @@ load_model_job <- function(session, bytes) {
   job[["params"]] <- list()
   job[["submitted_at"]] <- run_started %||% now
   job[["started_at"]] <- run_started %||% now
-  job[["completed_at"]] <- run_finished %||% now
+  job[["ended_at"]] <- run_finished %||% now
+  job[["abort_requested_at"]] <- NULL
+  job[["abort_cause"]] <- NULL
+  job[["cause"]] <- NULL
   job[["mirai"]] <- NULL
   job[["result"]] <- result
   job[["error"]] <- NULL
   job[["progress"]] <- list()
   job[["pending_expr"]] <- NULL
   job[["pending_env"]] <- NULL
-  job[["status"]] <- "complete"
+  job[["status"]] <- "completed"
 
   session[["jobs"]][[job_id]] <- job
   touch_session(session)
@@ -280,9 +291,9 @@ load_model_job <- function(session, bytes) {
 }
 
 
-#' Promote queued jobs into running when slots are available
+#' Promote pending jobs into running when slots are available
 #'
-#' Walks every session's job env, collects queued jobs across all
+#' Walks every session's job env, collects pending jobs across all
 #' sessions, sorts by `submitted_at`, and launches as many as
 #' `max_concurrent - count_active_jobs()` allows. For each promotion,
 #' emits a `job.started` event to the owning session.
@@ -296,7 +307,7 @@ load_model_job <- function(session, bytes) {
 #' @author EDG
 #' @keywords internal
 #' @noRd
-promote_queued_jobs <- function(server) {
+promote_pending_jobs <- function(server) {
   max_c <- server[["max_concurrent"]] %||% 8L
   free <- max_c - count_active_jobs()
   if (free <= 0L) {
@@ -304,28 +315,32 @@ promote_queued_jobs <- function(server) {
   }
 
   reg <- session_registry()
-  queued <- list()
+  pending <- list()
   for (sid in ls(reg)) {
     s <- reg[[sid]]
     jobs <- s[["jobs"]]
     for (jid in ls(jobs)) {
       j <- jobs[[jid]]
-      if (identical(j[["status"]], "queued")) {
-        queued[[length(queued) + 1L]] <- j
+      if (identical(j[["status"]], "pending")) {
+        pending[[length(pending) + 1L]] <- j
       }
     }
   }
-  if (length(queued) == 0L) {
+  if (length(pending) == 0L) {
     return(0L)
   }
 
-  ts <- vapply(queued, function(j) as.numeric(j[["submitted_at"]]), numeric(1L))
-  queued <- queued[order(ts)]
+  ts <- vapply(
+    pending,
+    function(j) as.numeric(j[["submitted_at"]]),
+    numeric(1L)
+  )
+  pending <- pending[order(ts)]
 
-  n_promote <- min(free, length(queued))
+  n_promote <- min(free, length(pending))
   promoted <- 0L
   for (i in seq_len(n_promote)) {
-    job <- queued[[i]]
+    job <- pending[[i]]
     tryCatch(
       {
         job[["mirai"]] <- launch_job(
@@ -371,13 +386,13 @@ promote_queued_jobs <- function(server) {
           package = "rtemis.server"
         )
         job[["status"]] <- "failed"
-        job[["completed_at"]] <- Sys.time()
+        job[["ended_at"]] <- Sys.time()
         job[["pending_expr"]] <- NULL
         job[["pending_env"]] <- NULL
         job[["error"]] <- list(
           code = "internal_error",
           message = paste0(
-            "Failed to start queued job: ",
+            "Failed to start pending job: ",
             conditionMessage(e)
           )
         )
@@ -388,10 +403,10 @@ promote_queued_jobs <- function(server) {
 }
 
 
-#' Queue position (1-based) of a queued job
+#' Queue position (1-based) of a pending job
 #'
-#' Counts queued jobs across all sessions with an earlier
-#' `submitted_at`, plus one. Returns `NULL` for non-queued jobs.
+#' Counts pending jobs across all sessions with an earlier
+#' `submitted_at`, plus one. Returns `NULL` for a job that is not pending.
 #'
 #' @param job Job env.
 #'
@@ -401,7 +416,7 @@ promote_queued_jobs <- function(server) {
 #' @keywords internal
 #' @noRd
 job_queue_position <- function(job) {
-  if (!identical(job[["status"]], "queued")) {
+  if (!identical(job[["status"]], "pending")) {
     return(NULL)
   }
   my_ts <- as.numeric(job[["submitted_at"]])
@@ -412,7 +427,7 @@ job_queue_position <- function(job) {
     for (jid in ls(jobs)) {
       j <- jobs[[jid]]
       if (
-        identical(j[["status"]], "queued") &&
+        identical(j[["status"]], "pending") &&
           as.numeric(j[["submitted_at"]]) < my_ts
       ) {
         ahead <- ahead + 1L
@@ -423,7 +438,7 @@ job_queue_position <- function(job) {
 }
 
 
-#' Count active (running or cancelling) jobs across all sessions
+#' Count running jobs across all sessions
 #'
 #' @return Integer.
 #'
@@ -436,8 +451,7 @@ count_active_jobs <- function() {
   for (sid in ls(reg)) {
     jobs <- reg[[sid]][["jobs"]]
     for (jid in ls(jobs)) {
-      st <- jobs[[jid]][["status"]]
-      if (identical(st, "running") || identical(st, "cancelling")) {
+      if (identical(jobs[[jid]][["status"]], "running")) {
         total <- total + 1L
       }
     }
@@ -446,7 +460,7 @@ count_active_jobs <- function() {
 }
 
 
-#' Count a session's queued, running, and cancelling jobs
+#' Count a session's pending and running jobs
 #'
 #' @param session Session env.
 #'
@@ -462,7 +476,7 @@ count_unfinished_jobs <- function(session) {
     function(jid) jobs[[jid]][["status"]],
     character(1L)
   )
-  sum(statuses %in% c("queued", "running", "cancelling"))
+  sum(statuses %in% c("pending", "running"))
 }
 
 
@@ -471,17 +485,18 @@ count_unfinished_jobs <- function(session) {
 #' Used before the session is removed, when no later tick will finalize them.
 #'
 #' @param session Session env.
+#' @param cause Character \{"request", "shutdown"\}: What ends the jobs.
 #'
 #' @return `NULL`, invisibly.
 #'
 #' @author EDG
 #' @keywords internal
 #' @noRd
-stop_session_jobs <- function(session) {
+stop_session_jobs <- function(session, cause = "request") {
   jobs <- session[["jobs"]]
   for (jid in ls(jobs)) {
-    if (jobs[[jid]][["status"]] %in% c("queued", "running")) {
-      cancel_job(session, jid)
+    if (jobs[[jid]][["status"]] %in% c("pending", "running")) {
+      abort_job(session, jid, cause = cause)
     }
   }
   invisible(NULL)
@@ -493,7 +508,7 @@ stop_session_jobs <- function(session) {
 #' Non-blocking check for job resolution
 #'
 #' Returns `TRUE` if the mirai has resolved and the job was finalized
-#' (status moved to `complete` / `failed` / `cancelled`). Returns
+#' (status moved to `completed` / `failed` / `aborted`). Returns
 #' `FALSE` if the mirai is still running.
 #'
 #' This is the polling primitive the host event loop calls each tick on
@@ -507,10 +522,10 @@ stop_session_jobs <- function(session) {
 #' @keywords internal
 #' @noRd
 check_job_resolved <- function(job) {
-  if (job[["status"]] %in% c("complete", "failed", "cancelled")) {
+  if (job[["status"]] %in% JOB_ENDED) {
     return(TRUE) # already finalized
   }
-  if (identical(job[["status"]], "queued")) {
+  if (identical(job[["status"]], "pending")) {
     return(FALSE) # not started yet; no mirai handle to poll
   }
   if (mirai::unresolved(job[["mirai"]])) {
@@ -528,13 +543,12 @@ check_job_resolved <- function(job) {
 #'
 #' Status transitions:
 #'
-#' - mirai produced a value, status was `cancelling` -> `cancelled`
-#'   (the cancel raced with normal completion; client asked, treat as
-#'   cancelled).
-#' - mirai produced a value, status was `running` -> `complete`.
-#' - mirai produced an `errorValue`, status was `cancelling` ->
-#'   `cancelled` (stop_mirai signaled an error).
-#' - mirai produced an `errorValue`, status was `running` -> `failed`.
+#' - mirai produced a value -> `completed`, whether or not an abort was
+#'   requested: the job ran to its end before the abort took effect.
+#' - mirai produced an `errorValue` after an abort request -> `aborted`, with
+#'   the request's cause.
+#' - mirai produced a `miraiInterrupt` -> `aborted`, with cause `interrupt`.
+#' - mirai produced any other error -> `failed`, with `error`.
 #'
 #' @param job Job env.
 #'
@@ -547,42 +561,31 @@ finalize_job <- function(job) {
   m <- job[["mirai"]]
   value <- m$data
   is_err <- inherits(value, "errorValue") || inherits(value, "miraiError")
-  was_cancelling <- identical(job[["status"]], "cancelling")
 
-  job[["completed_at"]] <- Sys.time()
+  job[["ended_at"]] <- Sys.time()
 
-  if (is_err) {
-    if (was_cancelling) {
-      job[["status"]] <- "cancelled"
-      job[["error"]] <- list(
-        code = "cancelled",
-        message = "Job cancelled."
-      )
-    } else {
-      job[["status"]] <- "failed"
-      job[["error"]] <- list(
-        code = "internal_error",
-        message = format_mirai_error(value)
-      )
-    }
+  if (!is_err) {
+    job[["status"]] <- "completed"
+    job[["result"]] <- value
+  } else if (!is.null(job[["abort_requested_at"]])) {
+    job[["status"]] <- "aborted"
+    job[["cause"]] <- job[["abort_cause"]]
+  } else if (inherits(value, "miraiInterrupt")) {
+    job[["status"]] <- "aborted"
+    job[["cause"]] <- "interrupt"
   } else {
-    if (was_cancelling) {
-      # Daemon completed before the cancel landed - honor the client's
-      # request by reporting cancellation, but keep the result available
-      # so callers can fetch it if they choose.
-      job[["status"]] <- "cancelled"
-      job[["result"]] <- value
-    } else {
-      job[["status"]] <- "complete"
-      job[["result"]] <- value
-    }
+    job[["status"]] <- "failed"
+    job[["error"]] <- list(
+      code = "internal_error",
+      message = format_mirai_error(value)
+    )
   }
 
   dur <- if (!is.null(job[["started_at"]])) {
     sprintf(
       " in %.2fs",
       as.numeric(
-        difftime(job[["completed_at"]], job[["started_at"]], units = "secs")
+        difftime(job[["ended_at"]], job[["started_at"]], units = "secs")
       )
     )
   } else {
@@ -605,6 +608,9 @@ finalize_job <- function(job) {
       " ",
       job[["status"]],
       dur,
+      if (identical(job[["status"]], "aborted")) {
+        paste0(" (", job[["cause"]], ")")
+      },
       ".",
       package = "rtemis.server"
     )
@@ -648,26 +654,32 @@ format_mirai_error <- function(value) {
 }
 
 
-# %% Cancellation ------------------------------------------------------------
+# %% Abort ------------------------------------------------------------------
 
-#' Cancel a job
+#' Statuses of a job that has ended
+#' @keywords internal
+#' @noRd
+JOB_ENDED <- c("completed", "failed", "aborted")
+
+
+#' Abort a job
 #'
-#' If the job is already done, returns `FALSE`. Otherwise
-#' marks `cancelling` and asks mirai to stop the task. The actual status
-#' transition to `cancelled` happens in `finalize_job()` once the daemon
-#' returns. Compiled code does not check for R interrupts; see spec
-#' paragraph 6.6.
+#' A pending job never reached a daemon and ends at once as `aborted`. A
+#' running job keeps the status `running`, records `abort_requested_at`, and
+#' mirai is asked to stop the task; `finalize_job()` sets the end status once
+#' the daemon returns. Compiled code does not check for R interrupts; see spec
+#' paragraph 6.6. A job that has ended is left as it is.
 #'
 #' @param session Session env.
 #' @param job_id Character scalar.
+#' @param cause Character \{"request", "shutdown"\}: What ends the job.
 #'
-#' @return Logical scalar - `TRUE` if cancellation was requested,
-#'   `FALSE` if the job was already done.
+#' @return The job env.
 #'
 #' @author EDG
 #' @keywords internal
 #' @noRd
-cancel_job <- function(session, job_id) {
+abort_job <- function(session, job_id, cause = "request") {
   job <- session[["jobs"]][[job_id]]
   if (is.null(job)) {
     rtemis.core::abort(
@@ -677,32 +689,30 @@ cancel_job <- function(session, job_id) {
       class = "rtemislive_not_found"
     )
   }
-  if (job[["status"]] %in% c("complete", "failed", "cancelled")) {
-    return(FALSE)
+  if (job[["status"]] %in% JOB_ENDED || !is.null(job[["abort_requested_at"]])) {
+    return(job)
   }
-  if (identical(job[["status"]], "queued")) {
-    # Never reached a daemon; transition straight to cancelled. The
-    # `emitted_resolution` flag is intentionally left unset so
-    # `poll_active_jobs()` will emit the `job.cancelled` event on the
-    # next tick.
-    job[["status"]] <- "cancelled"
-    job[["completed_at"]] <- Sys.time()
+  if (identical(job[["status"]], "pending")) {
+    # The `emitted_resolution` flag stays unset, so `poll_active_jobs()` emits
+    # `job.aborted` on the next tick.
+    job[["status"]] <- "aborted"
+    job[["cause"]] <- cause
+    job[["ended_at"]] <- Sys.time()
     job[["pending_expr"]] <- NULL
     job[["pending_env"]] <- NULL
-    job[["error"]] <- list(
-      code = "cancelled",
-      message = "Job cancelled before start."
-    )
     touch_session(session)
     rtemis.core::info(
       "Job ",
       job_id,
-      " cancelled before start.",
+      " aborted before start (",
+      cause,
+      ").",
       package = "rtemis.server"
     )
-    return(TRUE)
+    return(job)
   }
-  job[["status"]] <- "cancelling"
+  job[["abort_requested_at"]] <- Sys.time()
+  job[["abort_cause"]] <- cause
   tryCatch(
     mirai::stop_mirai(job[["mirai"]]),
     error = function(e) {
@@ -715,10 +725,12 @@ cancel_job <- function(session, job_id) {
   rtemis.core::info(
     "Job ",
     job_id,
-    " cancellation requested.",
+    " abort requested (",
+    cause,
+    ").",
     package = "rtemis.server"
   )
-  TRUE
+  job
 }
 
 
@@ -768,17 +780,23 @@ job_summary <- function(job) {
     } else {
       iso8601(job[["started_at"]])
     },
-    completed_at = if (is.null(job[["completed_at"]])) {
+    ended_at = if (is.null(job[["ended_at"]])) {
       NULL
     } else {
-      iso8601(job[["completed_at"]])
+      iso8601(job[["ended_at"]])
     },
+    abort_requested_at = if (is.null(job[["abort_requested_at"]])) {
+      NULL
+    } else {
+      iso8601(job[["abort_requested_at"]])
+    },
+    cause = job[["cause"]],
     stage = prog[["stage"]],
     fraction = prog[["fraction"]],
     last_message = prog[["message"]],
     error = job[["error"]]
   )
-  if (identical(job[["status"]], "queued")) {
+  if (identical(job[["status"]], "pending")) {
     out[["queue_position"]] <- job_queue_position(job)
   }
   out
@@ -802,8 +820,8 @@ list_jobs <- function(session) {
 
 #' Delete a finished job
 #'
-#' Refuses a running or cancelling job: a client cancels it and waits for its
-#' resolution first.
+#' Refuses a pending or running job: a client aborts it and waits for its
+#' end first.
 #'
 #' @param session Session env.
 #' @param job_id Character scalar.
@@ -823,11 +841,11 @@ delete_job <- function(session, job_id) {
     return(FALSE)
   }
   job <- jobs[[job_id]]
-  if (job[["status"]] %in% c("running", "cancelling", "queued")) {
+  if (!job[["status"]] %in% JOB_ENDED) {
     rtemis.core::abort(
       "Cannot delete a ",
       job[["status"]],
-      " job - cancel and wait first.",
+      " job - abort it and wait for its end first.",
       class = "rtemislive_invalid_params"
     )
   }
